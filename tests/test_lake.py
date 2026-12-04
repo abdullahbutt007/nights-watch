@@ -21,16 +21,19 @@ from pyspark.sql import functions as F  # noqa: E402
 
 from nightswatch.lake.tables import (  # noqa: E402
     ALL_TABLES,
+    BRONZE,
     QUARANTINE,
     QUARANTINE_SCHEMA,
     SILVER,
     SILVER_SCHEMA,
     SPECS,
     ddl,
+    evolve_statements,
 )
-from nightswatch.lake.writers import merge_sql, parse_json, schema_id, to_bronze  # noqa: E402
+from nightswatch.lake.writers import merge_sql, parse_json, to_bronze  # noqa: E402
+from nightswatch.stream.decode import schema_id  # noqa: E402
 from nightswatch.stream.job import to_kafka  # noqa: E402
-from nightswatch.stream.normalize import UNIFIED_COLUMNS  # noqa: E402
+from nightswatch.stream.normalize import BASE_FIELDS, EVOLVED_FIELDS, UNIFIED_COLUMNS  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -86,9 +89,23 @@ def test_clean_json_round_trips_into_silver_schema(spark):
     assert back.first().asDict() == df.first().asDict()
 
 
-def test_quarantine_schema_matches_what_the_job_emits():
-    assert [f.name for f in QUARANTINE_SCHEMA.fields] == [*UNIFIED_COLUMNS, "dq_error", "processed_at"]
-    assert [f.name for f in SILVER_SCHEMA.fields] == [*UNIFIED_COLUMNS, "processed_at"]
+def test_table_schemas_match_the_job_with_evolved_fields_last():
+    base = [n for n, _ in BASE_FIELDS]
+    evolved = [n for n, _ in EVOLVED_FIELDS]
+    assert evolved == ["app_protocol"]
+    assert [f.name for f in SILVER_SCHEMA.fields] == [*base, "processed_at", *evolved]
+    assert [f.name for f in QUARANTINE_SCHEMA.fields] == [*base, "dq_error", "processed_at", *evolved]
+    # every column the job emits has a home in the table (JSON is matched by name)
+    assert set(UNIFIED_COLUMNS) | {"processed_at"} == {f.name for f in SILVER_SCHEMA.fields}
+
+
+def test_existing_tables_evolve_by_adding_columns_at_the_end():
+    v1_silver = [f.name for f in SILVER_SCHEMA.fields if f.name != "app_protocol"]
+    assert evolve_statements(SILVER, v1_silver) == [
+        "ALTER TABLE lake.silver.events ADD COLUMNS (`app_protocol` string)"
+    ]
+    assert evolve_statements(SILVER, [f.name for f in SILVER_SCHEMA.fields]) == []  # already current
+    assert evolve_statements(BRONZE, [f.name for f in SPECS[BRONZE][0].fields]) == []  # bytes: never changes
 
 
 def test_table_ddl(spark):

@@ -4,7 +4,7 @@
 
 **A real-time security data platform.** Night's Watch ingests a continuous stream of security telemetry from a simulated 200-person company, cleans and stores it in a lakehouse, and runs behavioural anomaly detection on top to catch attacks as they happen.
 
-> Status: **Stage 3 of 6 in progress.** Done: telemetry simulator, streaming backbone and data contracts (Stage 1); real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2); an Iceberg lakehouse on S3-compatible storage with exactly-once bronze and idempotent silver, verified record by record against Kafka (Stage 3). Next: schema evolution.
+> Status: **Stage 3 of 6 complete.** Done: telemetry simulator, streaming backbone and data contracts (Stage 1); real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2); an Iceberg lakehouse on S3-compatible storage with exactly-once bronze, idempotent silver and governed schema evolution, verified record by record against Kafka (Stage 3).
 
 ---
 
@@ -63,6 +63,8 @@ Other commands (`make help` lists them all):
 | `make test` / `make lint` | Test suite / Ruff |
 | `make test-spark` | Full suite including Spark tests, inside the Spark container |
 | `make stream-stop` / `make stream-reset` | Stop the job (resumable) / reprocess everything from scratch |
+| `make schemas` | Register every contract version (compatibility-checked); prove a breaking change is refused |
+| `make demo-day2` | Day 2: new attacks + the firewall upgrade at noon (network contract v1 → v2) |
 | `make lake-up` / `make lake-smoke` | Start the lakehouse / prove it works |
 | `make lake-verify` / `make lake-explore` / `make lake-compact` / `make lake-sql Q=...` | Reconcile with Kafka / tour it / maintain it / query it |
 | `make down` / `make reset` | Stop (keep data) / stop and wipe everything |
@@ -181,6 +183,34 @@ And the clean data already gives away two attacks to plain SQL (`make lake-explo
 
 `make lake-smoke` creates a throwaway table and checks, in order: create through the REST catalog, write and read back, day partitioning, files actually stored in S3, time travel to an earlier commit, schema evolution (new column, old rows read as null), `MERGE` as an idempotent upsert, rollback to an earlier snapshot, and that snapshot history is kept. **9/9 pass.**
 
+### Schema evolution: a firewall upgrade, mid-day
+
+On day 2 (`make demo-day2`), Meridian's firewall is upgraded at **12:00**. From then on every network flow also carries **`app_protocol`** (`https`, `smb`, `ssh`, `rdp`…), which is **version 2** of the network-flow contract. Everything before noon, and all of day 1, stays version 1. The pipeline handles both, side by side, for good:
+
+| Layer | What changes |
+|---|---|
+| **Contracts** | `schemas/network_flow_v2.avsc` adds one optional field (default `null`). `make schemas` (run by `make up`) registers every version **oldest first**, checks each against the registry's **BACKWARD** compatibility rule, and then proves a breaking change (a new *required* field) is **refused**. Producers no longer register schemas themselves (`auto.register.schemas = false`). A version has to pass the gate before anything is written with it. |
+| **Producer** | Each event carries the contract version it was written with, and is validated and serialised with *that* version. |
+| **Spark** | Decodes every message with **the exact schema that wrote it**, looked up by the id in its 5-byte header, and projects all versions onto the latest field list. A v1 message gets `app_protocol = null`. An id the job doesn't know decodes to nulls and is quarantined, never guessed. |
+| **Silver (Iceberg)** | On startup the job compares each table with the current contract and adds missing columns with `ALTER TABLE … ADD COLUMNS`. That's a metadata-only change: no file is rewritten, and every row written earlier reads `app_protocol` as `null`. |
+| **Bronze** | Nothing. It stores raw bytes plus their schema id, which is exactly why it never needs migrating. |
+
+Why decoding by id matters: Avro bytes aren't self-describing, so reading v1 bytes with the v2 schema runs past the end of the record (a test demonstrates the `EOFError`). This closes the Stage 2 "known limitation", which also applied to `make verify`; it now decodes by id too.
+
+`make lake-verify` adds two checks: every silver network row is traced through its Kafka coordinates to its raw message in bronze (**lineage**), and `app_protocol` is present **if and only if** that message's writer was v2.
+
+**Verified result (day 1 + day 2):**
+
+| Check | Result |
+|---|---|
+| Registry | network v1 kept id 2, v2 registered as id 6; a breaking change (new required field) **rejected** |
+| Spark at startup | `nw.raw.network-value decoding writer versions: v1 (id 2), v2 (id 6)`; silver and quarantine evolved with `ADD COLUMNS (app_protocol)`, with no data rewritten |
+| Bronze | 439,518 raw network messages tagged id 2, 192,146 tagged id 6 |
+| Silver | 628,605 network events: **437,404 written as v1, 191,201 as v2**; `app_protocol` present on exactly the v2 ones, **0 mismatches**, every row traced to its raw bytes |
+| End to end | `make verify` 7/7 (1,103,611 raw → 1,098,263 clean, 5,348 duplicates removed); `make lake-verify` **9/9** |
+
+Why add the field at all? After the upgrade, normal traffic is almost entirely `https`, `snmp` and `ssh`, while **241 `smb`, 140 `msrpc` and 132 `rdp`** flows stand out: almost all of them are day 2's lateral-movement scan. A quiet attack becomes visible in a single column, which is exactly the kind of signal Stage 5 will use.
+
 ## Topics
 
 | Topic | Partitions | Key | Contents |
@@ -243,7 +273,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **RocksDB state store:** dedup state lives off the JVM heap, which is the production choice when state grows.
 - **Two queries (clean, quarantine), not one:** each has its own checkpoint and can fail or restart independently. The cost is that both read and parse the full stream. The first live run showed it isn't negligible: the quarantine query spent ~2.6 s per 5-second batch to find almost nothing, competing with the clean query, which was running at 4.7–4.9 s per 5 s batch. So quarantine now runs every **60 s** (rejects aren't urgent, and bigger batches amortise Spark's fixed per-batch cost), and Spark gets 4 cores instead of 3.
 - **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes will be idempotent in Stage 3.
-- **Known limitation:** the Avro schema ID in each message is ignored. Spark decodes with the schema file in `schemas/`. That's fine while schemas are stable; Stage 3 introduces schema evolution and this becomes a registry lookup.
+- ~~**Known limitation:** the Avro schema ID in each message is ignored.~~ Fixed in Stage 3: every message is decoded with its writer schema, looked up by id (see *Schema evolution*).
 
 **Stage 3**
 
@@ -256,6 +286,8 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Two different exactly-once mechanisms:** bronze and quarantine use Iceberg's streaming sink, which records each micro-batch's epoch in the snapshot and skips a batch it has already committed. Silver reads a topic that is itself at-least-once (Stage 2 → Kafka), so it needs more than that: an insert-only `MERGE` keyed on `event_id`. Matching on `event_time` too (it never changes for an event), plus the batch's time range, lets Iceberg touch only the day partitions involved. Spark turns an insert-only `MERGE` into an anti-join and an append, so no existing files are rewritten.
 - **Partitioning follows the questions asked:** silver by event day and type, because detection asks "what happened on day X" and "show me network events". Bronze by topic and ingest day, because replays ask "re-read topic Y since Z".
 - **Small files are expected, and handled:** a commit every minute across several partitions creates many small files. `make lake-compact` merges them into large ones and expires old snapshots. In Stage 4, Airflow runs it on a schedule.
+- **Schema-first, not producer-first:** the registry is the gate, and a contract version is registered (and compatibility-checked) before any producer can use it. That also means a consumer started after `make schemas` already knows every version it will see. The registry is read once at startup, so a version registered while the job runs is quarantined until the next restart. That's a deliberate, safe failure mode rather than a silent misread.
+- **New fields go at the end, everywhere:** that's where Iceberg places a column added to an existing table, so a freshly created table and an evolved one have identical layouts, and silver's insert-only `MERGE` lines up by name either way.
 - **Credentials:** the S3 key in `docker/seaweedfs/s3.json` and `docker-compose.yml` is a fixed, local-only development credential for a service bound to `127.0.0.1`. It isn't a secret and isn't used anywhere else.
 
 ## Roadmap
@@ -264,8 +296,8 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 |---|---|---|
 | 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
-| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | In progress (all but schema evolution done and verified) |
-| 4 | dbt models + tests on Trino (gold layer), Airflow orchestration and backfills | |
+| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | Done |
+| 4 | dbt models + tests on Trino (gold layer), Airflow orchestration and backfills | Next |
 | 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
 
@@ -280,10 +312,10 @@ scenarios/                  demo.yaml (scripted attacks), quiet.yaml (no attacks
 schemas/*.avsc              Avro data contracts
 scripts/create_topics.sh    topic creation (run by the topic-init container)
 src/nightswatch/simulator/  company, behaviour, attacks, chaos, sinks, engine, CLI, reference export
-src/nightswatch/stream/     normalize.py (transformations), job.py (the streaming job)
+src/nightswatch/stream/     normalize.py (transformations), decode.py (decode by writer schema), job.py
 src/nightswatch/lake/       catalog.py, tables.py (definitions), writers.py (bronze/silver streaming),
                             smoke, verify, explore, maintain (compaction), sql, reset
-src/nightswatch/tools/      peek (read topics back), verify_stage2 (raw vs clean proof)
+src/nightswatch/tools/      peek, verify_stage2 (raw vs clean proof), schemas (contract governance)
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
 .github/workflows/ci.yml    GitHub Actions: lint + full test suite incl. Spark on every push
 ```

@@ -17,7 +17,7 @@ from pyspark.sql import types as T
 # The clean event contract (silver layer). One wide, sparse schema for every event type, so
 # downstream detection can look at "everything device X did" in a single table.
 # ---------------------------------------------------------------------------------------------
-UNIFIED_FIELDS: list[tuple[str, T.DataType]] = [
+BASE_FIELDS: list[tuple[str, T.DataType]] = [
     ("event_id", T.StringType()),
     ("event_type", T.StringType()),  # auth | network | dns | file
     ("event_time", T.TimestampType()),  # UTC, parsed from the source's own format
@@ -56,6 +56,14 @@ UNIFIED_FIELDS: list[tuple[str, T.DataType]] = [
     ("kafka_offset", T.LongType()),
     ("ingest_time", T.TimestampType()),  # when Kafka received it (wall clock)
 ]
+
+# Fields added after the first release, oldest first. Always appended at the END of every schema:
+# that's where Iceberg puts a column added to an existing table, so new and evolved tables match.
+EVOLVED_FIELDS: list[tuple[str, T.DataType]] = [
+    ("app_protocol", T.StringType()),  # network_flow v2 (firewall upgrade); null for v1 and non-network
+]
+
+UNIFIED_FIELDS = BASE_FIELDS + EVOLVED_FIELDS
 UNIFIED_COLUMNS = [name for name, _ in UNIFIED_FIELDS]
 _TYPES = dict(UNIFIED_FIELDS)
 
@@ -165,6 +173,7 @@ def unify_network(df: DataFrame, local_tz: str, syslog_year: int) -> DataFrame:
             "bytes_out": F.col("bytes_out"),
             "bytes_in": F.col("bytes_in"),
             "duration_ms": F.col("duration_ms"),
+            "app_protocol": F.lower(F.col("app_protocol")),
         },
         local_tz,
         syslog_year,

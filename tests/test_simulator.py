@@ -9,7 +9,7 @@ from itertools import pairwise
 
 import pytest
 
-from nightswatch.config import SCHEMA_FILES, load_config, load_schema_str
+from nightswatch.config import SCHEMA_FILES, SCHEMA_VERSIONS, load_config, load_schema_str
 from nightswatch.simulator.attacks import AttackScheduler
 from nightswatch.simulator.company import build_company, deterministic_public_ip
 from nightswatch.simulator.engine import Simulation
@@ -21,7 +21,7 @@ class RecordingSink(NullSink):
         super().__init__(topics)
         self.sent, self.dlq, self.truth = [], [], []
 
-    def _write(self, topic, key, value, stream):
+    def _write(self, topic, key, value, stream, schema=None):
         (self.truth if stream == "ground_truth" else self.sent).append((topic, key, value))
 
     def _write_dlq(self, ev, topic, error):
@@ -129,11 +129,101 @@ def test_avro_round_trip_with_mock_registry(cfg):
     _, sink, _ = run(cfg, 20, start="2026-12-08T10:00:00")
     by_topic = {t: v for t, _, v in sink.sent}
     topics = cfg["kafka"]["topics"]
-    for stream, schema in SCHEMA_FILES.items():
+    for stream, versions in SCHEMA_VERSIONS.items():
         if stream == "ground_truth":
             continue
         topic = topics[stream]
-        ser = AvroSerializer(registry, load_schema_str(schema))
+        ser = AvroSerializer(registry, load_schema_str(versions[0]))  # no upgrade configured: all v1
         de = AvroDeserializer(registry)
         ctx = SerializationContext(topic, MessageField.VALUE)
         assert de(ser(by_topic[topic], ctx), ctx) == by_topic[topic]
+
+
+# ---------------------------------------------------------------- Stage 3: schema evolution
+class SchemaRecordingSink(NullSink):
+    def __init__(self, topics):
+        super().__init__(topics)
+        self.records = []  # (schema name, value)
+
+    def _write(self, topic, key, value, stream, schema=None):
+        self.records.append((schema, value))
+
+
+def test_firewall_upgrade_switches_network_contract_at_the_configured_time(cfg):
+    cfg["attacks"]["per_sim_day"] = 0
+    cfg["chaos"].update(late_fraction=0, duplicate_fraction=0, malformed_fraction=0)
+    cfg["contracts"] = {"network_flow_v2_from": "2026-12-08T10:10:00"}
+    sink = SchemaRecordingSink(cfg["kafka"]["topics"])
+    Simulation(cfg, sink, truth_file=None, quiet=True, start="2026-12-08T10:00:00").run(20, speed=0)
+    upgrade_ms = int(datetime(2026, 12, 8, 10, 10).timestamp() * 1000)
+    network = [(s, v) for s, v in sink.records if s and s.startswith("network_flow")]
+    v1 = [v for s, v in network if s == "network_flow"]
+    v2 = [v for s, v in network if s == "network_flow_v2"]
+    assert v1 and v2
+    assert all("app_protocol" not in v and int(v["ts"]) < upgrade_ms for v in v1)
+    assert all(v["app_protocol"] and int(v["ts"]) >= upgrade_ms for v in v2)
+    assert {v["app_protocol"] for v in v2} >= {"https", "snmp"}
+    assert sink.counts["schema:network_flow"] == len(v1) and sink.counts["schema:network_flow_v2"] == len(v2)
+
+
+def test_without_an_upgrade_the_firewall_stays_on_v1(cfg):
+    sink = SchemaRecordingSink(cfg["kafka"]["topics"])
+    Simulation(cfg, sink, truth_file=None, quiet=True, start="2026-12-08T10:00:00").run(5, speed=0)
+    assert {s for s, _ in sink.records if s and s.startswith("network")} == {"network_flow"}
+
+
+def test_every_contract_version_round_trips_through_a_registry(cfg):
+    pytest.importorskip("confluent_kafka.schema_registry")
+    from confluent_kafka.schema_registry import SchemaRegistryClient
+    from confluent_kafka.schema_registry.avro import AvroDeserializer, AvroSerializer
+    from confluent_kafka.serialization import MessageField, SerializationContext
+
+    from nightswatch.config import SCHEMA_VERSIONS
+
+    cfg["contracts"] = {"network_flow_v2_from": "2026-12-08T10:03:00"}
+    sink = SchemaRecordingSink(cfg["kafka"]["topics"])
+    Simulation(cfg, sink, truth_file=None, quiet=True, start="2026-12-08T10:00:00").run(6, speed=0)
+    sample = {}
+    for schema, value in sink.records:
+        sample.setdefault(schema, value)
+    registry = SchemaRegistryClient.new_client({"url": "mock://nightswatch-evolution"})
+    ctx = SerializationContext("nw.raw.network", MessageField.VALUE)
+    for name in SCHEMA_VERSIONS["network"]:
+        payload = AvroSerializer(registry, load_schema_str(name))(sample[name], ctx)
+        assert AvroDeserializer(registry)(payload, ctx) == sample[name]  # reader uses the WRITER's id
+
+
+def test_v1_bytes_cannot_be_read_with_the_v2_schema_alone():
+    """Why consumers must decode with the writer's schema: Avro bytes aren't self-describing."""
+    import io
+
+    from fastavro import parse_schema, schemaless_reader, schemaless_writer
+
+    v1 = parse_schema(json.loads(load_schema_str("network_flow")))
+    v2 = parse_schema(json.loads(load_schema_str("network_flow_v2")))
+    record = {
+        "event_id": "e",
+        "ts": "1",
+        "sensor": "fw",
+        "src_ip": "10.0.0.1",
+        "src_port": 1,
+        "dst_ip": "1.1.1.1",
+        "dst_port": 443,
+        "protocol": "TCP",
+        "bytes_out": 1,
+        "bytes_in": 1,
+        "duration_ms": 1,
+        "src_hostname": None,
+    }
+    buf = io.BytesIO()
+    schemaless_writer(buf, v1, record)
+    with pytest.raises(EOFError):  # naive: pretend the v1 bytes were written with v2
+        schemaless_reader(io.BytesIO(buf.getvalue()), v2)
+    resolved = schemaless_reader(io.BytesIO(buf.getvalue()), v1, v2)  # writer v1, reader v2
+    assert resolved["app_protocol"] is None and resolved["dst_port"] == 443
+
+
+def test_progress_counts_each_event_once(cfg):
+    """Regression: per-contract-version counters made the live 'sent' total double-count."""
+    sim, sink, summary = run(cfg, 15, start="2026-12-08T10:00:00")
+    assert sim._sent() == len(sink.sent) + len(sink.dlq)

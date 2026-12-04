@@ -24,6 +24,7 @@ from ..config import PROJECT_ROOT, SCHEMA_FILES
 from ..lake.catalog import lake_session
 from ..lake.tables import ensure_tables
 from ..lake.writers import start_lake_queries
+from .decode import decode_all_versions, registry_versions
 from .normalize import normalise
 
 
@@ -53,15 +54,37 @@ def build_spark(cfg: dict) -> SparkSession:
     )
 
 
+_VERSIONS_CACHE: dict[str, list[tuple[int | None, str]]] = {}
+
+
+def known_versions(cfg: dict, event_type: str, topic: str) -> list[tuple[int | None, str]]:
+    """Every registered writer schema for this topic, as [(schema id, schema json)], fetched once.
+
+    Falls back to the local contract file (decode every message with it) if the registry has no
+    versions yet, e.g. the very first run before anything was produced or registered.
+    """
+    if topic not in _VERSIONS_CACHE:
+        subject = f"{topic}-value"
+        found = registry_versions(cfg["kafka"]["schema_registry_url"], subject)
+        if found:
+            _VERSIONS_CACHE[topic] = [(sid, schema) for _, sid, schema in found]
+            listed = ", ".join(f"v{v} (id {sid})" for v, sid, _ in found)
+            print(f"  {subject:<26} decoding writer versions: {listed}", flush=True)
+        else:
+            local = (Path(cfg["paths"]["schemas"]) / f"{SCHEMA_FILES[event_type]}.avsc").read_text()
+            _VERSIONS_CACHE[topic] = [(None, local)]
+            print(f"  {subject:<26} not in the registry yet: decoding with the local contract", flush=True)
+    return _VERSIONS_CACHE[topic]
+
+
 def read_raw(spark: SparkSession, cfg: dict, event_type: str, topic: str) -> DataFrame:
     """Kafka -> decoded Avro fields as columns (+ Kafka metadata).
 
-    Confluent wire format: byte 0 = magic (0), bytes 1-4 = schema id, then the Avro body.
-    Spark's from_avro wants only the body, so we strip the 5-byte header. PERMISSIVE mode turns
-    an undecodable record into nulls (-> quarantine) instead of killing the stream.
+    Each message is decoded with the schema version that wrote it (see decode.py). PERMISSIVE mode
+    turns an undecodable record into nulls (-> quarantine) instead of killing the stream.
     """
     k = cfg["kafka"]
-    schema_json = (Path(cfg["paths"]["schemas"]) / f"{SCHEMA_FILES[event_type]}.avsc").read_text()
+    latest = (Path(cfg["paths"]["schemas"]) / f"{SCHEMA_FILES[event_type]}.avsc").read_text()
     stream = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", k["bootstrap_servers"])
@@ -71,11 +94,16 @@ def read_raw(spark: SparkSession, cfg: dict, event_type: str, topic: str) -> Dat
         .option("failOnDataLoss", "false")
         .load()
     )
-    body = F.expr("substring(value, 6, length(value) - 5)")
-    decoded = from_avro(F.when(F.expr("substring(value, 1, 1) = X'00'"), body), schema_json, {"mode": "PERMISSIVE"})
-    field_names = [f["name"] for f in json.loads(schema_json)["fields"]]
-    return stream.select(
-        *[decoded.getField(n).alias(n) for n in field_names],
+    decoded = decode_all_versions(
+        stream,
+        "value",
+        known_versions(cfg, event_type, topic),
+        latest,
+        lambda body, writer: from_avro(body, writer, {"mode": "PERMISSIVE"}),
+    )
+    field_names = [f["name"] for f in json.loads(latest)["fields"]]
+    return decoded.select(
+        *field_names,
         F.col("topic").alias("kafka_topic"),
         F.col("partition").alias("kafka_partition"),
         F.col("offset").alias("kafka_offset"),

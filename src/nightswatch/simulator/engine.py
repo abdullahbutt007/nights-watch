@@ -33,7 +33,10 @@ class Simulation:
         self.start = self.now
         self.rng = random.Random(seed)
         self.company = build_company(cfg, cfg["company"].get("seed", seed))
-        self.factory = EventFactory(self.rng, self.company.domain)
+        v2_from = (cfg.get("contracts") or {}).get("network_flow_v2_from")
+        self.factory = EventFactory(
+            self.rng, self.company.domain, datetime.fromisoformat(v2_from).replace(tzinfo=tz) if v2_from else None
+        )
         self.normal = NormalActivity(self.company, self.factory, self.rng, cfg["rates"], cfg)
         self.attacks = AttackScheduler(self.company, self.factory, self.rng, cfg, self.now)
         self.chaos = Chaos(self.rng, cfg["chaos"])
@@ -111,4 +114,6 @@ class Simulation:
         }
 
     def _sent(self) -> int:
-        return sum(v for k, v in self.sink.counts.items() if k != "ground_truth")
+        """Messages produced: one per event (or DLQ reject). The per-contract-version counters
+        ("schema:<name>") are a breakdown of the same events, so they're not added again."""
+        return sum(v for k, v in self.sink.counts.items() if k != "ground_truth" and not k.startswith("schema:"))

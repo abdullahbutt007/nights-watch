@@ -12,12 +12,13 @@ from __future__ import annotations
 import io
 import json
 import time
+import urllib.request
 import uuid
 from collections import Counter
 
 from fastavro import parse_schema, schemaless_reader
 
-from ..config import SCHEMA_FILES, load_config, load_schema_str
+from ..config import load_config
 
 RAW = ("auth", "network", "dns", "file")
 
@@ -71,12 +72,21 @@ def main() -> int:
 
     raw_ids: Counter = Counter()
     raw_by_type: Counter = Counter()
+    writers: dict[int, object] = {}
+
+    def writer_schema(schema_id: int):
+        """The exact schema that wrote a message, fetched from the registry by id (cached)."""
+        if schema_id not in writers:
+            url = f"{k['schema_registry_url'].rstrip('/')}/schemas/ids/{schema_id}"
+            with urllib.request.urlopen(url, timeout=10) as r:
+                writers[schema_id] = parse_schema(json.loads(json.load(r)["schema"]))
+        return writers[schema_id]
+
+    def decode(v: bytes) -> str:
+        # Confluent framing: magic byte, 4-byte schema id, then the Avro body.
+        return schemaless_reader(io.BytesIO(v[5:]), writer_schema(int.from_bytes(v[1:5], "big")))["event_id"]
+
     for stream in RAW:
-        schema = parse_schema(json.loads(load_schema_str(SCHEMA_FILES[stream])))
-
-        def decode(v, schema=schema):
-            return schemaless_reader(io.BytesIO(v[5:]), schema)["event_id"]  # skip Confluent 5-byte header
-
         for event_id in read_topic(bootstrap, k["topics"][stream], decode, k["topics"][stream]):
             raw_ids[event_id] += 1
             raw_by_type[stream] += 1

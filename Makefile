@@ -5,21 +5,25 @@ TOOLS = docker compose --profile stream run --rm spark-tools
 .DEFAULT_GOAL := help
 .PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
-	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql
+	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2
 
 help: ## Show this help
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
 
 setup: ## Create .venv and install the project + dev tools
 	python3 -m venv .venv
 	$(PY) -m pip install --upgrade pip
 	$(PY) -m pip install -e ".[dev]"
 
-up: ## Start Redpanda + Console and create topics
+up: ## Start Redpanda + Console, create topics, register data contracts
 	docker compose up -d
 	@echo "Waiting for topics..."; docker compose wait topic-init >/dev/null 2>&1 || true
 	@docker compose logs topic-init | tail -n 10
+	@$(PY) -m nightswatch.tools.schemas
 	@echo "Console: http://localhost:8085"
+
+schemas: ## Register every contract version (compatibility-checked) and prove breaking changes are refused
+	$(PY) -m nightswatch.tools.schemas
 
 down: ## Stop everything (data is kept)
 	docker compose --profile stream down
@@ -40,6 +44,9 @@ simulate: ## Live stream: 8 sim-hours at 60x (1 sim-minute per second) with rand
 
 demo: ## Scripted demo day: one of each attack type, streamed at 120x
 	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/demo.yaml --duration 20h --speed 120
+
+demo-day2: ## Day 2 (8 Dec): new attacks + a firewall upgrade at noon (network contract v1 -> v2)
+	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/demo_day2.yaml --duration 20h --speed 120
 
 sample: ## No Kafka needed: write one simulated day to data/sample/*.jsonl
 	$(PY) -m nightswatch.simulator --sink jsonl --duration 24h --speed 0

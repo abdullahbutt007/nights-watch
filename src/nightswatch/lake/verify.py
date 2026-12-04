@@ -10,6 +10,7 @@ from __future__ import annotations
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from ..stream.decode import registry_versions
 from ..stream.job import load_pipeline_config
 from .catalog import lake_session
 from .tables import BRONZE, QUARANTINE, SILVER
@@ -87,6 +88,38 @@ def main() -> int:
         f"{silver_total - silver_distinct:,} duplicates",
     )
     check("Silver: nothing that isn't in the clean stream", extra == 0, f"{extra:,} unknown")
+
+    # ---------------- schema evolution: lineage from every silver network row back to its raw bytes
+    versions = registry_versions(k["schema_registry_url"], f"{k['sources']['network']}-value")
+    v2_ids = [sid for _, sid, schema in versions if "app_protocol" in schema]
+    net = silver.filter("event_type = 'network'").select(
+        "kafka_topic", "kafka_partition", "kafka_offset", "app_protocol"
+    )
+    raw = bronze.select(F.col("topic").alias("kafka_topic"), "kafka_partition", "kafka_offset", "schema_id")
+    linked = net.join(raw, ["kafka_topic", "kafka_partition", "kafka_offset"], "left")
+    stats = linked.agg(
+        F.count("*").alias("rows"),
+        F.sum(F.col("schema_id").isNull().cast("int")).alias("unlinked"),
+        F.sum(F.col("schema_id").isin(v2_ids or [-1]).cast("int")).alias("v2"),
+        F.sum((F.col("schema_id").isin(v2_ids or [-1]) != F.col("app_protocol").isNotNull()).cast("int")).alias(
+            "mismatched"
+        ),
+    ).first()
+    listed = ", ".join(f"v{v}=id {sid}" for v, sid, _ in versions)
+    print(
+        f"  network contract versions: {listed}; silver network rows: {stats.rows:,} "
+        f"({stats.rows - (stats.v2 or 0):,} written as v1, {stats.v2 or 0:,} as v2)"
+    )
+    check(
+        "Lineage: every silver network row traced to its raw message in bronze",
+        (stats.unlinked or 0) == 0,
+        f"{stats.unlinked:,} unlinked",
+    )
+    check(
+        "Schema evolution: app_protocol present exactly when the writer used v2",
+        (stats.mismatched or 0) == 0,
+        f"{stats.mismatched:,} mismatched",
+    )
 
     # ---------------- quarantine
     q_kafka = kafka_batch(spark, cfg, [k["sinks"]["quarantine"]]).count()

@@ -45,7 +45,7 @@ class Capture(NullSink):
         self.rows = {s: [] for s in ("auth", "network", "dns", "file")}
         self.truth = []
 
-    def _write(self, topic, key, value, stream):
+    def _write(self, topic, key, value, stream, schema=None):
         if stream == "ground_truth":
             self.truth.append(value)
         else:
@@ -343,3 +343,83 @@ def test_backlog_replay_per_source_watermarks_lose_nothing(spark, clean_run, tmp
     assert batches >= 8
     assert dropped == 0
     assert out.count() == sum(len(r) for r in sink.rows.values())
+
+
+# ---------------------------------------------------------------- Stage 3: schema evolution
+def test_decoder_routes_each_message_to_its_writer_schema(spark):
+    """Messages carry their writer's schema id; each is decoded only with that version, then
+    projected onto the latest field list. Unknown ids and non-Avro bytes decode to nulls."""
+    from nightswatch.stream.decode import decode_all_versions
+
+    v1, v2 = load_schema_str("network_flow"), load_schema_str("network_flow_v2")
+    base = {
+        "ts": "1796629392123",
+        "sensor": "fw-core01",
+        "src_ip": "10.20.10.11",
+        "src_port": 50000,
+        "dst_ip": "10.10.0.20",
+        "dst_port": 445,
+        "protocol": "TCP",
+        "bytes_out": 10,
+        "bytes_in": 20,
+        "duration_ms": 5,
+        "src_hostname": None,
+    }
+
+    def framed(schema_id, record):
+        return bytearray(b"\x00" + schema_id.to_bytes(4, "big") + json.dumps(record).encode())
+
+    rows = [
+        (framed(1, {**base, "event_id": "old"}),),
+        (framed(2, {**base, "event_id": "new", "app_protocol": "smb"}),),
+        (framed(99, {**base, "event_id": "from-the-future", "app_protocol": "x"}),),
+        (bytearray(b'{"not": "avro"}'),),
+    ]
+    df = spark.createDataFrame(rows, "value binary")
+
+    def fake_decode(body, writer_json):  # stands in for from_avro (needs the spark-avro jar)
+        return F.from_json(body.cast("string"), avro_to_struct(json.loads(writer_json)))
+
+    out = decode_all_versions(df, "value", [(1, v1), (2, v2)], v2, fake_decode).collect()
+    assert [r._schema_id for r in out] == [1, 2, 99, None]
+    assert (out[0].event_id, out[0].app_protocol, out[0].dst_port) == ("old", None, 445)
+    assert (out[1].event_id, out[1].app_protocol, out[1].dst_port) == ("new", "smb", 445)
+    assert out[2].event_id is None and out[2].app_protocol is None  # unknown id -> nulls -> quarantine
+    assert out[3].event_id is None  # not Avro at all
+
+
+def test_decoder_falls_back_to_local_contract_when_registry_is_empty(spark):
+    from nightswatch.stream.decode import decode_all_versions
+
+    v2 = load_schema_str("network_flow_v2")
+    df = spark.createDataFrame(
+        [(bytearray(b"\x00\x00\x00\x00\x07" + b'{"event_id": "x", "dst_port": 22}'),)], "value binary"
+    )
+    out = decode_all_versions(
+        df, "value", [(None, v2)], v2, lambda b, w: F.from_json(b.cast("string"), avro_to_struct(json.loads(w)))
+    ).first()
+    assert (out.event_id, out.dst_port) == ("x", 22)
+
+
+def test_app_protocol_flows_into_the_clean_contract(spark):
+    cfg = load_config()
+    cfg["attacks"]["per_sim_day"] = 0
+    cfg["chaos"].update(late_fraction=0, duplicate_fraction=0, malformed_fraction=0)
+    cfg["contracts"] = {"network_flow_v2_from": "2026-12-08T10:05:00"}
+    sink = Capture(cfg["kafka"]["topics"])
+    sim = Simulation(cfg, sink, truth_file=None, quiet=True, start="2026-12-08T10:00:00")
+    sim.run(10, speed=0)
+    clean = normalise(
+        raw_frames(spark, sink),
+        spark.createDataFrame(asset_rows(sim.company)),
+        spark.createDataFrame(user_rows(sim.company)),
+        TZ,
+        YEAR,
+    )
+    upgrade = datetime(2026, 12, 8, 10, 5)
+    net = clean.filter("event_type = 'network'")
+    assert net.filter(F.col("event_time") < upgrade).filter("app_protocol IS NOT NULL").count() == 0
+    after = net.filter(F.col("event_time") >= upgrade)
+    assert after.count() > 0 and after.filter("app_protocol IS NULL").count() == 0
+    assert clean.filter("event_type <> 'network' AND app_protocol IS NOT NULL").count() == 0
+    assert clean.filter("dq_error IS NOT NULL").count() == 0

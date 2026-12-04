@@ -2,6 +2,7 @@
 
 kafka:
   bootstrap_servers: redpanda:9092      # address inside the Docker network
+  schema_registry_url: http://redpanda:8081
   starting_offsets: earliest            # first run only; after that the checkpoint decides
   max_offsets_per_trigger: 60000        # cap per micro-batch so a backlog can't blow up memory
   sources:

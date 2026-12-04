@@ -42,6 +42,10 @@ attacks:
   max_concurrent: 2
   types: [brute_force, insider_exfil, lateral_movement, dns_beaconing]
 
+# Contract versions in use by the (simulated) log sources.
+contracts:
+  network_flow_v2_from: null    # when the firewall starts logging v2 (adds app_protocol); null = never
+
 kafka:
   bootstrap_servers: 127.0.0.1:19092   # not 'localhost' — see docker-compose.yml
   schema_registry_url: http://127.0.0.1:18081

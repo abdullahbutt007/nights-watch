@@ -17,14 +17,35 @@ class Event:
     stream: str = field(compare=False)  # auth | network | dns | file
     key: str = field(compare=False)  # Kafka key -> partitioning by device/host
     value: dict[str, Any] = field(compare=False)
+    schema: str | None = field(default=None, compare=False)  # contract version; None = current
+
+
+# What the upgraded firewall (network_flow v2) reports as the application protocol.
+APP_PROTOCOLS = {
+    443: "https",
+    445: "smb",
+    22: "ssh",
+    3389: "rdp",
+    135: "msrpc",
+    161: "snmp",
+    873: "rsync",
+    53: "dns",
+    88: "kerberos",
+    389: "ldap",
+    587: "smtp",
+    1433: "mssql",
+    5432: "postgres",
+}
 
 
 class EventFactory:
     """Builds raw records exactly as each source would log them."""
 
-    def __init__(self, rng: random.Random, domain: str):
+    def __init__(self, rng: random.Random, domain: str, network_v2_from: datetime | None = None):
         self.rng = rng
         self.domain = domain
+        # From this moment the firewall runs the upgraded firmware and logs with contract v2.
+        self.network_v2_from = network_v2_from
 
     def _id(self) -> str:
         return str(uuid.UUID(int=self.rng.getrandbits(128), version=4))
@@ -90,7 +111,11 @@ class EventFactory:
             if src_hostname
             else None,
         }
-        return Event(t, "network", key or src_hostname or src_ip, value)
+        schema = "network_flow"
+        if self.network_v2_from is not None and t >= self.network_v2_from:
+            value["app_protocol"] = APP_PROTOCOLS.get(dst_port, "unknown")
+            schema = "network_flow_v2"
+        return Event(t, "network", key or src_hostname or src_ip, value, schema)
 
     def dns(
         self,

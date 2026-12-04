@@ -13,19 +13,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pyspark.sql import Column, DataFrame, SparkSession
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
+from ..stream.decode import schema_id
 from .tables import BRONZE, QUARANTINE, QUARANTINE_SCHEMA, SILVER, SILVER_SCHEMA
 
 SILVER_BATCH_VIEW = "nw_silver_batch"
-
-
-def schema_id(value: Column) -> Column:
-    """Confluent wire format: magic byte 0, then a 4-byte big-endian schema id. Null if not Avro."""
-    header_hex = F.hex(F.substring(value, 2, 4))
-    return F.when(F.substring(value, 1, 1) == F.expr("X'00'"), F.conv(header_hex, 16, 10).cast("int"))
 
 
 def kafka_stream(spark: SparkSession, cfg: dict, topics: list[str]) -> DataFrame:

@@ -8,7 +8,7 @@ from __future__ import annotations
 from ..stream.job import load_pipeline_config
 from .catalog import lake_session
 from .maintain import fmt, table_stats
-from .tables import ALL_TABLES, SILVER
+from .tables import ALL_TABLES, BRONZE, SILVER
 
 
 def section(title: str) -> None:
@@ -42,6 +42,20 @@ def main() -> int:
             )
         print(f"\n  Try it yourself:  SELECT ... FROM {SILVER} VERSION AS OF <snapshot_id>")
         print(f"               or:  SELECT ... FROM {SILVER} TIMESTAMP AS OF '<yyyy-mm-dd hh:mm:ss>'")
+
+    section("Schema evolution: the firewall upgrade, as seen by each layer")
+    print("  Bronze keeps raw bytes, each tagged with the Schema Registry id that wrote it:")
+    sql(f"""SELECT schema_id, count(*) AS raw_network_messages, min(ingest_time) AS first_seen
+            FROM {BRONZE} WHERE topic = 'nw.raw.network' GROUP BY 1 ORDER BY 1""").show(truncate=False)
+    print("  Silver decodes each with its own version; app_protocol appears from the upgrade on:")
+    sql(f"""SELECT date(event_time) AS day,
+                   CASE WHEN hour(event_time) < 12 THEN 'before 12:00' ELSE 'from 12:00' END AS period,
+                   count(*) AS network_events, count(app_protocol) AS with_app_protocol
+            FROM {SILVER} WHERE event_type = 'network' GROUP BY 1, 2 ORDER BY 1, 2""").show(truncate=False)
+    sql(f"""SELECT app_protocol, count(*) AS events, round(sum(bytes_out) / 1e9, 2) AS gb_out
+            FROM {SILVER} WHERE app_protocol IS NOT NULL GROUP BY 1 ORDER BY events DESC LIMIT 8""").show(
+        truncate=False
+    )
 
     section("A first look: who reads lots of files in the middle of the night? (00:00-05:00)")
     sql(f"""SELECT user, src_host, src_dept, count(*) AS file_reads,

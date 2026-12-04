@@ -22,11 +22,15 @@ def load_schema_str(name: str) -> str:
     return (SCHEMA_DIR / f"{name}.avsc").read_text(encoding="utf-8")
 
 
-# Which schema file belongs to which logical stream.
-SCHEMA_FILES = {
-    "auth": "auth_event",
-    "network": "network_flow",
-    "dns": "dns_query",
-    "file": "file_access",
-    "ground_truth": "attack_ground_truth",
+# Every version of every data contract, oldest first. Producers may write any listed version;
+# consumers must read them all. The last entry is the current one.
+SCHEMA_VERSIONS = {
+    "auth": ["auth_event"],
+    "network": ["network_flow", "network_flow_v2"],  # v2: firewall upgrade adds app_protocol
+    "dns": ["dns_query"],
+    "file": ["file_access"],
+    "ground_truth": ["attack_ground_truth"],
 }
+
+# The current (latest) contract for each stream.
+SCHEMA_FILES = {stream: versions[-1] for stream, versions in SCHEMA_VERSIONS.items()}

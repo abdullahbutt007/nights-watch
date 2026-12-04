@@ -1,0 +1,16 @@
+# Day 2: a different day (new seed, so new event ids) with a mid-day firewall upgrade.
+# From 12:00 network flows are written with contract v2 (adds app_protocol). Everything before
+# noon, and all of day 1, stays v1 — the pipeline must handle both side by side.
+# Run:  make demo-day2
+simulation:
+  start: "2026-12-08T00:00:00"     # Tuesday, midnight
+  seed: 8
+contracts:
+  network_flow_v2_from: "2026-12-08T12:00:00"
+attacks:
+  per_sim_day: 0
+  scripted:
+    - {type: insider_exfil,    at: "2026-12-08T02:05:00"}
+    - {type: brute_force,      at: "2026-12-08T04:40:00"}
+    - {type: dns_beaconing,    at: "2026-12-08T09:15:00"}
+    - {type: lateral_movement, at: "2026-12-08T14:20:00"}   # after the upgrade: its scans carry app_protocol

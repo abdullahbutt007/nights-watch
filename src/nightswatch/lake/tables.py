@@ -10,7 +10,7 @@ from __future__ import annotations
 from pyspark.sql import SparkSession
 from pyspark.sql import types as T
 
-from ..stream.normalize import UNIFIED_FIELDS
+from ..stream.normalize import BASE_FIELDS, EVOLVED_FIELDS
 
 BRONZE = "lake.bronze.raw_events"
 SILVER = "lake.silver.events"
@@ -30,13 +30,20 @@ BRONZE_SCHEMA = T.StructType(
     ]
 )
 
+
+def _fields(pairs):
+    return [T.StructField(n, t) for n, t in pairs]
+
+
+# Evolved fields go last, after the pipeline columns, matching where ALTER TABLE ADD COLUMN puts them.
 SILVER_SCHEMA = T.StructType(
-    [T.StructField(n, t) for n, t in UNIFIED_FIELDS] + [T.StructField("processed_at", T.TimestampType())]
+    _fields(BASE_FIELDS) + [T.StructField("processed_at", T.TimestampType())] + _fields(EVOLVED_FIELDS)
 )
 
 QUARANTINE_SCHEMA = T.StructType(
-    [T.StructField(n, t) for n, t in UNIFIED_FIELDS]
+    _fields(BASE_FIELDS)
     + [T.StructField("dq_error", T.StringType()), T.StructField("processed_at", T.TimestampType())]
+    + _fields(EVOLVED_FIELDS)
 )
 
 # Iceberg table properties shared by every table.
@@ -66,8 +73,27 @@ def ddl(table: str) -> str:
     )
 
 
+def evolve_statements(table: str, existing_columns: list[str]) -> list[str]:
+    """ALTER statements adding any contract field the live table doesn't have yet (in order, at the end).
+
+    Iceberg tracks columns by id, not position or name, so adding one is a metadata-only change:
+    no data file is rewritten, and rows written before it simply read the new column as null.
+    """
+    have = {c.lower() for c in existing_columns}
+    schema, _ = SPECS[table]
+    return [
+        f"ALTER TABLE {table} ADD COLUMNS (`{f.name}` {f.dataType.simpleString()})"
+        for f in schema.fields
+        if f.name.lower() not in have
+    ]
+
+
 def ensure_tables(spark: SparkSession) -> None:
+    """Create missing tables; evolve existing ones to the current contract."""
     for ns in sorted({t.rsplit(".", 1)[0] for t in ALL_TABLES}):
         spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}")
     for table in ALL_TABLES:
         spark.sql(ddl(table))
+        for stmt in evolve_statements(table, spark.table(table).columns):
+            spark.sql(stmt)
+            print(f"  schema evolution: {stmt}", flush=True)

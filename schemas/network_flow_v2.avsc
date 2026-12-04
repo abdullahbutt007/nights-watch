@@ -1,0 +1,72 @@
+{
+  "type": "record",
+  "name": "NetworkFlow",
+  "namespace": "nightswatch.raw",
+  "doc": "Raw network flow summary from the core firewall. Timestamp is epoch milliseconds as a string. Version 2 (firewall upgrade): adds app_protocol.",
+  "fields": [
+    {
+      "name": "event_id",
+      "type": "string"
+    },
+    {
+      "name": "ts",
+      "type": "string",
+      "doc": "Epoch millis as a string, e.g. '1764838402123'"
+    },
+    {
+      "name": "sensor",
+      "type": "string"
+    },
+    {
+      "name": "src_ip",
+      "type": "string"
+    },
+    {
+      "name": "src_port",
+      "type": "int"
+    },
+    {
+      "name": "dst_ip",
+      "type": "string"
+    },
+    {
+      "name": "dst_port",
+      "type": "int"
+    },
+    {
+      "name": "protocol",
+      "type": "string",
+      "doc": "TCP | UDP"
+    },
+    {
+      "name": "bytes_out",
+      "type": "long"
+    },
+    {
+      "name": "bytes_in",
+      "type": "long"
+    },
+    {
+      "name": "duration_ms",
+      "type": "long"
+    },
+    {
+      "name": "src_hostname",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Often missing; casing/FQDN inconsistent when present"
+    },
+    {
+      "name": "app_protocol",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Application protocol identified by the firewall (https, smb, ssh, rdp, dns, ...). Added in v2; null in v1 messages."
+    }
+  ]
+}
