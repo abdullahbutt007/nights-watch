@@ -22,6 +22,8 @@ from pyspark.sql.avro.functions import from_avro
 
 from ..config import PROJECT_ROOT, SCHEMA_FILES
 from ..lake.catalog import lake_session
+from ..lake.tables import ensure_tables
+from ..lake.writers import start_lake_queries
 from .normalize import normalise
 
 
@@ -197,10 +199,12 @@ def main(argv=None) -> int:
 
     cfg = load_pipeline_config(args.config)
     spark = build_spark(cfg)
-    queries = start(cfg, spark)
+    ensure_tables(spark)
+    queries = start(cfg, spark) + start_lake_queries(spark, cfg)
     print(
         f"Streaming: {', '.join(cfg['kafka']['sources'].values())} -> "
-        f"{cfg['kafka']['sinks']['clean']} (+ {cfg['kafka']['sinks']['quarantine']}). "
+        f"{cfg['kafka']['sinks']['clean']} (+ {cfg['kafka']['sinks']['quarantine']}) "
+        f"-> lakehouse (bronze, silver, quarantine every {cfg['lake'].get('trigger', '60 seconds')}). "
         f"Spark UI: http://localhost:4040",
         flush=True,
     )

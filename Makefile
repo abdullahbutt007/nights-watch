@@ -1,10 +1,11 @@
 # Night's Watch — common commands. Run `make help` to see them all.
 PY ?= .venv/bin/python
+TOOLS = docker compose --profile stream run --rm spark-tools
 
 .DEFAULT_GOAL := help
 .PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
-	lake-up lake-smoke
+	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
@@ -74,11 +75,12 @@ stream-logs: ## Follow the streaming job's log
 stream-stop: ## Stop the streaming job (progress is checkpointed)
 	docker compose --profile stream stop spark-stream
 
-stream-reset: ## Stop the job, forget its progress and empty the output topics (reprocess from scratch)
+stream-reset: ## Stop the job, forget its progress, empty its outputs + lake tables (reprocess from scratch)
 	docker compose --profile stream rm -sf spark-stream
 	docker volume rm -f nights-watch_spark-checkpoints
 	docker exec nw-redpanda rpk topic delete nw.events.clean nw.events.quarantine || true
 	docker compose run --rm topic-init
+	$(TOOLS) python3 -m nightswatch.lake.reset
 
 verify: ## Prove Stage 2: compare every raw event with the clean output
 	$(PY) -m nightswatch.tools.verify_stage2
@@ -93,4 +95,16 @@ lake-up: ## Start the lakehouse: SeaweedFS (S3) + Iceberg REST catalog, and crea
 	@echo "SeaweedFS UI: http://localhost:9333"
 
 lake-smoke: lake-up ## Prove the lakehouse works: create, write, time travel, evolve, merge, rollback
-	docker compose --profile stream run --rm --no-deps spark-stream python3 -m nightswatch.lake.smoke
+	$(TOOLS) python3 -m nightswatch.lake.smoke
+
+lake-explore: ## Table health, time travel and a first look at what the data shows
+	$(TOOLS) python3 -m nightswatch.lake.explore
+
+lake-verify: ## Prove Stage 3: bronze, silver and quarantine match Kafka exactly
+	$(TOOLS) python3 -m nightswatch.lake.verify
+
+lake-compact: ## Compact small files, rewrite manifests, expire old snapshots
+	$(TOOLS) python3 -m nightswatch.lake.maintain
+
+lake-sql: ## Run SQL on the lakehouse: make lake-sql Q="SELECT count(*) FROM lake.silver.events"
+	$(TOOLS) python3 -m nightswatch.lake.sql "$(Q)"

@@ -1,4 +1,4 @@
-# Night's Watch — Stage 2 stream-processing settings (Spark Structured Streaming).
+# Night's Watch — stream-processing (Stage 2) and lakehouse (Stage 3) settings.
 
 kafka:
   bootstrap_servers: redpanda:9092      # address inside the Docker network
@@ -12,6 +12,7 @@ kafka:
   sinks:
     clean: nw.events.clean
     quarantine: nw.events.quarantine
+  bronze_extra: [nw.dlq]                # landed in bronze too: rejects are data worth keeping
 
 processing:
   trigger: 5 seconds                    # clean stream micro-batch interval
@@ -27,6 +28,7 @@ lake:
   uri: http://iceberg-rest:8181         # Iceberg REST catalog
   warehouse: s3://warehouse/
   s3_endpoint: http://seaweedfs:8333
+  trigger: 60 seconds                   # lake commit interval: fewer, bigger files and snapshots
 
 paths:
   schemas: /opt/nightswatch/schemas

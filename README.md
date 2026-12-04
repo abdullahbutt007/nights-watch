@@ -64,6 +64,7 @@ Other commands (`make help` lists them all):
 | `make test-spark` | Full suite including Spark tests, inside the Spark container |
 | `make stream-stop` / `make stream-reset` | Stop the job (resumable) / reprocess everything from scratch |
 | `make lake-up` / `make lake-smoke` | Start the lakehouse / prove it works |
+| `make lake-verify` / `make lake-explore` / `make lake-compact` / `make lake-sql Q=...` | Reconcile with Kafka / tour it / maintain it / query it |
 | `make down` / `make reset` | Stop (keep data) / stop and wipe everything |
 
 ## Stage 2 — stream processing
@@ -139,6 +140,25 @@ make lake-smoke   # prove it end to end
 | **Iceberg REST catalog** (`apache/iceberg-rest-fixture`) | Knows which tables exist and where each table's current metadata is; backed by SQLite on a volume |
 | **Spark + Iceberg 1.10** | Reads and writes tables as `lake.<namespace>.<table>` |
 
+### What lands in the lake
+
+`make stream` now also runs three lakehouse writers, each committing once a minute:
+
+| Table | Fed from | Partitioned by | How it's written |
+|---|---|---|---|
+| `lake.bronze.raw_events` | the 4 raw topics + the DLQ | `topic`, day of ingest | Iceberg streaming sink: **exactly-once** per checkpoint. The original Kafka bytes are untouched, plus their Kafka coordinates and Schema Registry id |
+| `lake.silver.events` | `nw.events.clean` | day of event, `event_type` | `MERGE` on `event_id`, insert-only: **idempotent**, so a replay can never create a duplicate |
+| `lake.silver.quarantine` | `nw.events.quarantine` | day processed | Iceberg streaming sink |
+
+```bash
+make lake-verify     # bronze/silver/quarantine reconciled against Kafka, record by record
+make lake-explore    # table health, time travel, and a first look at what the data shows
+make lake-compact    # compact small files, rewrite manifests, expire old snapshots
+make lake-sql Q="SELECT event_type, count(*) FROM lake.silver.events GROUP BY 1"
+```
+
+These tools run in their own short-lived `spark-tools` container, so they never compete with the live job for memory.
+
 `make lake-smoke` creates a throwaway table and checks, in order: create through the REST catalog, write and read back, day partitioning, files actually stored in S3, time travel to an earlier commit, schema evolution (new column, old rows read as null), `MERGE` as an idempotent upsert, rollback to an earlier snapshot, and that snapshot history is kept. **9/9 pass.**
 
 ## Topics
@@ -211,6 +231,11 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **A REST catalog, not a Hadoop/filesystem catalog:** the REST protocol is what Spark, Trino, Flink and PyIceberg all speak, so Stage 4's Trino reads the same tables with no extra setup. Commits are atomic in the catalog, not reliant on S3 rename semantics.
 - **One list of JVM dependencies:** Kafka, Avro, Iceberg and the AWS bundle are declared once (`SPARK_PACKAGES` in the Dockerfile) and resolved at build time, so the containers start offline and versions can't drift between the job and the tools.
 - **Don't race the catalog:** the REST catalog is a JVM that takes a few seconds to start, so every Spark entry point waits for `/v1/config` before connecting instead of crashing.
+- **The lake is fed from Kafka, not from inside the Stage 2 query:** the clean stream keeps its 5-second latency for live consumers, while the lake commits once a minute, which means 12× fewer snapshots and bigger files. Either side can be stopped, replayed or rebuilt without touching the other.
+- **Bronze keeps the raw bytes, not decoded rows:** if a parsing bug is found next month, silver can be rebuilt from bronze with the fixed code. Decoding at landing time would bake the bug in. Each row keeps its Schema Registry id, so a future reader knows which contract version wrote it.
+- **Two different exactly-once mechanisms:** bronze and quarantine use Iceberg's streaming sink, which records each micro-batch's epoch in the snapshot and skips a batch it has already committed. Silver reads a topic that is itself at-least-once (Stage 2 → Kafka), so it needs more than that: an insert-only `MERGE` keyed on `event_id`. Matching on `event_time` too (it never changes for an event), plus the batch's time range, lets Iceberg touch only the day partitions involved. Spark turns an insert-only `MERGE` into an anti-join and an append, so no existing files are rewritten.
+- **Partitioning follows the questions asked:** silver by event day and type, because detection asks "what happened on day X" and "show me network events". Bronze by topic and ingest day, because replays ask "re-read topic Y since Z".
+- **Small files are expected, and handled:** a commit every minute across several partitions creates many small files. `make lake-compact` merges them into large ones and expires old snapshots. In Stage 4, Airflow runs it on a schedule.
 - **Credentials:** the S3 key in `docker/seaweedfs/s3.json` and `docker-compose.yml` is a fixed, local-only development credential for a service bound to `127.0.0.1`. It isn't a secret and isn't used anywhere else.
 
 ## Roadmap
@@ -219,7 +244,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 |---|---|---|
 | 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
-| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, schema evolution, compaction | In progress (foundations done) |
+| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | In progress (foundations + streaming writes built) |
 | 4 | dbt models + tests on Trino (gold layer), Airflow orchestration and backfills | |
 | 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
@@ -236,7 +261,8 @@ schemas/*.avsc              Avro data contracts
 scripts/create_topics.sh    topic creation (run by the topic-init container)
 src/nightswatch/simulator/  company, behaviour, attacks, chaos, sinks, engine, CLI, reference export
 src/nightswatch/stream/     normalize.py (transformations), job.py (the streaming job)
-src/nightswatch/lake/       catalog.py (Spark + Iceberg wiring), smoke.py (lakehouse smoke test)
+src/nightswatch/lake/       catalog.py, tables.py (definitions), writers.py (bronze/silver streaming),
+                            smoke, verify, explore, maintain (compaction), sql, reset
 src/nightswatch/tools/      peek (read topics back), verify_stage2 (raw vs clean proof)
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
 .github/workflows/ci.yml    GitHub Actions: lint + full test suite incl. Spark on every push

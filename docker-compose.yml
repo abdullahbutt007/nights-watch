@@ -204,6 +204,27 @@ services:
         limits:
           memory: 4G
 
+  # Same image, for short-lived lakehouse tools (smoke test, explore, verify, compaction, SQL).
+  # Separate from spark-stream so a tool run never competes with the live job's memory or UI port.
+  spark-tools:
+    profiles: ["stream"]
+    image: nightswatch/spark:3.5.8
+    depends_on:
+      iceberg-rest:
+        condition: service_started
+    environment:
+      <<: *s3-creds
+      SPARK_DRIVER_MEMORY: 1536m
+      SPARK_MASTER: local[2]
+    volumes:
+      - ./src:/opt/nightswatch/src:ro
+      - ./config:/opt/nightswatch/config:ro
+      - ./schemas:/opt/nightswatch/schemas:ro
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
+
 volumes:
   redpanda-data:
   spark-checkpoints:
