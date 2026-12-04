@@ -29,6 +29,8 @@ lake:
   warehouse: s3://warehouse/
   s3_endpoint: http://seaweedfs:8333
   trigger: 60 seconds                   # lake commit interval: fewer, bigger files and snapshots
+  max_offsets_per_trigger: 500000       # per lake batch. Must exceed one interval's worth of traffic
+                                        # (live peak ~140k/min), or the lake falls behind for good
 
 paths:
   schemas: /opt/nightswatch/schemas

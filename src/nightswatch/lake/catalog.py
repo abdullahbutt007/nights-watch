@@ -52,8 +52,14 @@ def wait_for_catalog(uri: str, timeout_s: float = 90) -> None:
     raise SystemExit(f"Iceberg REST catalog at {uri} not reachable after {timeout_s:.0f}s ({last}). Try: make lake-up")
 
 
-def lake_session(cfg: dict, app: str, master: str | None = None, extra: dict | None = None) -> SparkSession:
-    """A SparkSession with Kafka, Avro and Iceberg available, catalog ready."""
+def lake_session(
+    cfg: dict, app: str, master: str | None = None, extra: dict | None = None, log_level: str = "ERROR"
+) -> SparkSession:
+    """A SparkSession with Kafka, Avro and Iceberg available, catalog ready.
+
+    Tools log at ERROR: at WARN, routine events look like failures, e.g. Iceberg retrying a commit
+    that lost an optimistic-concurrency race with the live stream (expected, and handled).
+    """
     lake = cfg["lake"]
     wait_for_catalog(lake["uri"])
     b = (
@@ -67,5 +73,5 @@ def lake_session(cfg: dict, app: str, master: str | None = None, extra: dict | N
     for k, v in {**iceberg_conf(lake), **(extra or {})}.items():
         b = b.config(k, v)
     spark = b.getOrCreate()
-    spark.sparkContext.setLogLevel("WARN")
+    spark.sparkContext.setLogLevel(log_level)
     return spark

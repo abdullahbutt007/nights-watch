@@ -4,7 +4,7 @@
 
 **A real-time security data platform.** Night's Watch ingests a continuous stream of security telemetry from a simulated 200-person company, cleans and stores it in a lakehouse, and runs behavioural anomaly detection on top to catch attacks as they happen.
 
-> Status: **Stage 3 of 6 in progress.** Done: telemetry simulator, streaming backbone and data contracts (Stage 1); real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2); lakehouse foundations: S3-compatible storage, Iceberg REST catalog, verified with a smoke test (Stage 3, step 1).
+> Status: **Stage 3 of 6 in progress.** Done: telemetry simulator, streaming backbone and data contracts (Stage 1); real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2); an Iceberg lakehouse on S3-compatible storage with exactly-once bronze and idempotent silver, verified record by record against Kafka (Stage 3). Next: schema evolution.
 
 ---
 
@@ -159,6 +159,26 @@ make lake-sql Q="SELECT event_type, count(*) FROM lake.silver.events GROUP BY 1"
 
 These tools run in their own short-lived `spark-tools` container, so they never compete with the live job for memory.
 
+### Verified result (full demo day)
+
+`make lake-verify` reconciles every table against Kafka. **7/7 checks pass:**
+
+| | Kafka | Lakehouse |
+|---|---|---|
+| Raw messages (auth, network, DNS, file, DLQ) | 552,328 | **552,328** in bronze, 0 duplicates, even across two stream restarts mid-load |
+| Distinct clean events | 549,088 | **549,088** in silver: none missing, none extra, none duplicated |
+| Quarantined | 0 | 0 |
+
+Loading a full day's backlog took one commit per table: **bronze 192k rows in 5.9 s, silver 378k rows MERGEd in 10.8 s.** Compaction, run while the stream was writing, cut bronze from 25 files to 5 and silver from 14 to 4 (average file size ~5× larger), with row counts unchanged.
+
+And the clean data already gives away two attacks to plain SQL (`make lake-explore`): one Sales laptop made **2,260 file reads (34 GB) between midnight and 5 am** across engineering, finance, HR and sales shares (everyone else: 2), and one external IP made **403 failed VPN logins in 13 minutes**. The quiet attacks need Stage 5.
+
+### Two things the first run taught us
+
+**1. A batch-size cap is a throughput ceiling.** The lake writers first inherited Stage 2's cap of 60,000 messages per micro-batch. At one batch a minute, that's a hard limit of 1,000 events/s, below the live peak of ~2,300/s. During the demo's busy hours the lake would have fallen further behind every minute, forever. `make lake-verify` caught it (bronze stuck at exact multiples of ~60k), and the lake now has its own cap of 500k per batch, 3.5× the live peak.
+
+**2. Concurrent writers are normal, and Iceberg handles them.** Compaction and the live stream commit to the same tables. When both commit at once, one gets `CommitFailedException: branch main has changed`, re-reads the latest metadata and retries. That's optimistic concurrency working as designed (`commit.retry.num-retries` is raised for it), and the compaction above succeeded through several such retries. The tools log at ERROR so routine retries don't look like crashes.
+
 `make lake-smoke` creates a throwaway table and checks, in order: create through the REST catalog, write and read back, day partitioning, files actually stored in S3, time travel to an earlier commit, schema evolution (new column, old rows read as null), `MERGE` as an idempotent upsert, rollback to an earlier snapshot, and that snapshot history is kept. **9/9 pass.**
 
 ## Topics
@@ -244,7 +264,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 |---|---|---|
 | 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
-| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | In progress (foundations + streaming writes built) |
+| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | In progress (all but schema evolution done and verified) |
 | 4 | dbt models + tests on Trino (gold layer), Airflow orchestration and backfills | |
 | 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |

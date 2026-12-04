@@ -37,6 +37,7 @@ def build_spark(cfg: dict) -> SparkSession:
     return lake_session(
         cfg,
         "nightswatch-stream",
+        log_level="WARN",
         extra={
             "spark.sql.shuffle.partitions": str(p["shuffle_partitions"]),
             # RocksDB keeps the dedup state off the JVM heap — the production choice for big state.

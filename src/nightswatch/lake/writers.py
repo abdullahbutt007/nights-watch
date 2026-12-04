@@ -29,13 +29,20 @@ def schema_id(value: Column) -> Column:
 
 
 def kafka_stream(spark: SparkSession, cfg: dict, topics: list[str]) -> DataFrame:
+    """Kafka source for a lake writer.
+
+    The cap per micro-batch is the lake's own (not Stage 2's 60k): with one batch a minute, the cap
+    IS the maximum throughput. 60k/min is below the live peak (~140k/min), so the lake would fall
+    further behind every minute. Found by `make lake-verify` on the first run.
+    """
     k = cfg["kafka"]
+    cap = cfg["lake"].get("max_offsets_per_trigger", k["max_offsets_per_trigger"])
     return (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", k["bootstrap_servers"])
         .option("subscribe", ",".join(topics))
         .option("startingOffsets", k["starting_offsets"])
-        .option("maxOffsetsPerTrigger", k["max_offsets_per_trigger"])
+        .option("maxOffsetsPerTrigger", cap)
         .option("failOnDataLoss", "false")
         .load()
     )
