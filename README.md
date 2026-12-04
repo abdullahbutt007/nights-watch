@@ -89,6 +89,30 @@ What the job does to every event, in one pass:
 | Late, out-of-order events | 20-minute event-time watermark; late events are kept, not dropped |
 | Anything still untrustworthy | Routed to `nw.events.quarantine` with a `dq_error` reason |
 
+### Verified result (full demo day)
+
+`make verify` reads every raw event and every clean event and reconciles them record by record:
+
+| | |
+|---|---|
+| Raw messages in | 551,773 |
+| Duplicate deliveries (same `event_id` twice) | 2,685 |
+| Distinct raw events | 549,088 |
+| **Clean events out** | **549,088**, every distinct event exactly once |
+| Late events (up to 15 min out of order) dropped | **0** of 11,105 |
+| Quarantined | 0 |
+| Timestamps normalised | epoch 314,063 · syslog 192,872 · naive local 36,048 · ISO 6,105 |
+
+All seven checks pass: nothing missing, no duplicates, nothing invented, every timestamp parsed to UTC, every username and hostname canonical, and every internal IP resolved to a device.
+
+### A bug found in production-style testing: backlog replay dropped data
+
+The first live run was perfect. Then the job was restarted against a full day already sitting in Kafka (what you'd do after an outage) and **silently dropped tens of thousands of events as "late"**: `dropped late 73,385` in a single micro-batch.
+
+**Why:** the four sources were unioned and *then* given one watermark. Spark reads each topic at the same per-batch rate, so the small topics (auth 6k, file 36k events) were read to the end of the day in the first batch. That dragged the shared watermark to 19:40, while network (315k) and DNS (193k) had only been read up to the morning, so everything still unread in them counted as late. In real time it never shows, because all sources advance together. It only bites on a backlog, which is exactly when you can least afford it.
+
+**Fix:** a watermark on **each source before the union**, combined with Spark's `min` policy, so the overall watermark only advances as fast as the slowest source. A regression test reproduces the original failure (a fast and a slow file source, one watermark: data lost) and proves the fix (per-source watermarks: nothing lost).
+
 The output contract is one wide event schema for all four sources (see `UNIFIED_FIELDS` in [`normalize.py`](src/nightswatch/stream/normalize.py)), so detection can ask "what did FIN-L042 do in the last hour?" against a single table.
 
 ## Topics
@@ -149,7 +173,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Syslog has no year:** in production you'd infer it from ingest time (handling the December → January rollover). Here simulated time ≠ wall-clock time, so the year is pinned in `config/pipeline.yaml`, a deliberate, documented trade-off.
 - **IP before hostname:** hostnames are missing ~40% of the time and inconsistently formatted. The IP, checked against the asset inventory, is the reliable identity.
 - **Reference data as broadcast joins:** ~280 assets and 200 users is tiny, so every executor gets a copy and the stream never shuffles for enrichment. In a real company this would come from a CMDB or HR feed. Here it's exported from the simulator's company model (fixed company seed, so it matches every run).
-- **Watermark = 20 min:** the simulator delivers events up to 15 minutes late. The watermark is set above that, so nothing legitimate is dropped (verified: `numRowsDroppedByWatermark = 0`), while dedup state stays bounded.
+- **Watermark = 20 min, per source:** the simulator delivers events up to 15 minutes late. The watermark sits above that, so nothing legitimate is dropped (verified: 0 of 11,105 late events lost), while dedup state stays bounded (~58k ids at peak, flat over time). It's applied per source, not once after the union; see the backlog bug above.
 - **RocksDB state store:** dedup state lives off the JVM heap, which is the production choice when state grows.
 - **Two queries (clean, quarantine), not one:** each has its own checkpoint and can fail or restart independently. The cost is that both read and parse the full stream. The first live run showed it isn't negligible: the quarantine query spent ~2.6 s per 5-second batch to find almost nothing, competing with the clean query, which was running at 4.7–4.9 s per 5 s batch. So quarantine now runs every **60 s** (rejects aren't urgent, and bigger batches amortise Spark's fixed per-batch cost), and Spark gets 4 cores instead of 3.
 - **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes will be idempotent in Stage 3.

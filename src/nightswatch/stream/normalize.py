@@ -272,12 +272,26 @@ def with_dq(df: DataFrame) -> DataFrame:
 
 
 def normalise(
-    raw_by_type: dict[str, DataFrame], assets: DataFrame, users: DataFrame, local_tz: str, syslog_year: int
+    raw_by_type: dict[str, DataFrame],
+    assets: DataFrame,
+    users: DataFrame,
+    local_tz: str,
+    syslog_year: int,
+    watermark: str | None = None,
 ) -> DataFrame:
-    """Unify every source, union them, enrich, and tag data-quality problems."""
+    """Unify every source, union them, enrich, and tag data-quality problems.
+
+    If `watermark` is given it is applied to EACH source before the union, not once after it.
+    Spark then combines them with the "min" policy: the overall watermark only advances as fast
+    as the slowest source. With a single watermark after the union, a small topic that's read to
+    the end in one batch (e.g. during a backlog replay) drags the watermark forward and every
+    not-yet-read event in the bigger topics is silently dropped as "late". We hit exactly that.
+    """
     unified = None
     for event_type, df in raw_by_type.items():
         part = UNIFIERS[event_type](df, local_tz, syslog_year)
+        if watermark:
+            part = part.withWatermark("event_time", watermark)
         unified = part if unified is None else unified.unionByName(part)
     return with_dq(enrich(unified, assets, users))
 

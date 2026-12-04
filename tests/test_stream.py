@@ -248,23 +248,26 @@ def test_dq_gate_catches_bad_rows(spark, simulated):
 
 
 # ---------------------------------------------------------------- streaming semantics
-def test_streaming_dedup_and_late_events(spark, simulated, tmp_path):
-    """Run the real streaming path (file source instead of Kafka): unions, stream-static joins,
-    watermark and RocksDB-backed dedup. Duplicates must vanish; late events must survive."""
+def run_stream(spark, sim, rows_by_stream, tmp_path, files, watermark, per_source=True):
+    """Run the real streaming path with a file source standing in for Kafka.
+
+    `files[stream]` = how many files (so how many micro-batches) that source is split into.
+    Returns (output rows, rows dropped by the watermark, number of micro-batches).
+    """
     from nightswatch.stream.job import deduplicate
 
-    sim, sink = simulated
     spark.conf.set(
         "spark.sql.streaming.stateStore.providerClass",
         "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
     )
     raw = {}
-    for stream, rows in sink.rows.items():
+    for stream, rows in rows_by_stream.items():
         d = tmp_path / stream
         d.mkdir()
-        half = len(rows) // 2  # two files -> two micro-batches, so dedup must work across batches
-        for i, chunk in enumerate((rows[:half], rows[half:])):
-            (d / f"part-{i}.json").write_text("\n".join(json.dumps(r) for r in chunk))
+        n = files[stream]
+        size = -(-len(rows) // n)
+        for i in range(n):
+            (d / f"part-{i:03d}.json").write_text("\n".join(json.dumps(r) for r in rows[i * size : (i + 1) * size]))
         schema = avro_to_struct(json.loads(load_schema_str(SCHEMA_FILES[stream])))
         raw[stream] = (
             spark.readStream.schema(schema)
@@ -275,24 +278,68 @@ def test_streaming_dedup_and_late_events(spark, simulated, tmp_path):
             .withColumn("kafka_offset", F.lit(0).cast("long"))
             .withColumn("ingest_time", F.current_timestamp())
         )
-    parsed = normalise(
-        raw, spark.createDataFrame(asset_rows(sim.company)), spark.createDataFrame(user_rows(sim.company)), TZ, YEAR
-    )
+    assets = spark.createDataFrame(asset_rows(sim.company))
+    users = spark.createDataFrame(user_rows(sim.company))
+    if per_source:
+        parsed = normalise(raw, assets, users, TZ, YEAR, watermark=watermark)
+    else:  # the original (buggy) design: one watermark after the union
+        parsed = normalise(raw, assets, users, TZ, YEAR).withWatermark("event_time", watermark)
+    name = f"out_{tmp_path.name}".replace("-", "_")
     q = (
-        deduplicate(parsed, "20 minutes")
+        deduplicate(parsed)
         .writeStream.format("memory")
-        .queryName("clean_test")
+        .queryName(name)
         .option("checkpointLocation", str(tmp_path / "ckpt"))
         .trigger(availableNow=True)
         .start()
     )
     q.awaitTermination(300)
-    out = spark.table("clean_test")
+    dropped = sum(op.get("numRowsDroppedByWatermark", 0) for p in q.recentProgress for op in p["stateOperators"])
+    return spark.table(name), dropped, len(q.recentProgress)
 
+
+def test_streaming_dedup_and_late_events(spark, simulated, tmp_path):
+    """Unions, stream-static joins, watermark and RocksDB-backed dedup across micro-batches.
+    Duplicates must vanish; late events must survive."""
+    sim, sink = simulated
+    out, dropped, batches = run_stream(spark, sim, sink.rows, tmp_path, dict.fromkeys(sink.rows, 2), "20 minutes")
     sent = [r["event_id"] for rows in sink.rows.values() for r in rows]
     assert len(sent) > len(set(sent)), "fixture should contain duplicate deliveries"
     assert out.count() == len(set(sent)), "exactly one row per distinct event_id"
     assert out.select("event_id").distinct().count() == out.count()
-    dropped = sum(op.get("numRowsDroppedByWatermark", 0) for p in q.recentProgress for op in p["stateOperators"])
-    assert len(q.recentProgress) >= 2, "should have taken more than one micro-batch"
+    assert batches >= 2, "should have taken more than one micro-batch"
     assert dropped == 0, "late events must not be lost"
+
+
+@pytest.fixture(scope="module")
+def clean_run():
+    """40 simulated minutes with no chaos, so any watermark drop is a pipeline bug, not real lateness."""
+    cfg = load_config()
+    cfg["attacks"]["per_sim_day"] = 0
+    cfg["chaos"].update(late_fraction=0, duplicate_fraction=0, malformed_fraction=0)
+    sink = Capture(cfg["kafka"]["topics"])
+    sim = Simulation(cfg, sink, truth_file=None, quiet=True, start="2026-12-08T09:50:00")
+    sim.run(40, speed=0)
+    return sim, sink
+
+
+# Backlog replay: the small topics are read to the end in the first micro-batch, the big one in 8.
+UNEVEN = {"auth": 1, "file": 1, "dns": 1, "network": 8}
+
+
+def test_backlog_replay_regression_single_watermark_loses_data(spark, clean_run, tmp_path):
+    """Documents the bug found in the first live backlog replay: one watermark after the union is
+    dragged forward by the fastest source, and the slow source's events are dropped as 'late'."""
+    sim, sink = clean_run
+    out, dropped, _ = run_stream(spark, sim, sink.rows, tmp_path, UNEVEN, "5 minutes", per_source=False)
+    assert dropped > 0
+    assert out.count() < sum(len(r) for r in sink.rows.values())
+
+
+def test_backlog_replay_per_source_watermarks_lose_nothing(spark, clean_run, tmp_path):
+    """The fix: a watermark per source, combined with the 'min' policy -> nothing dropped."""
+    sim, sink = clean_run
+    out, dropped, batches = run_stream(spark, sim, sink.rows, tmp_path, UNEVEN, "5 minutes")
+    assert batches >= 8
+    assert dropped == 0
+    assert out.count() == sum(len(r) for r in sink.rows.values())

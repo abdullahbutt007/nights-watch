@@ -53,6 +53,9 @@ def build_spark(cfg: dict) -> SparkSession:
             "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
         )
         .config("spark.sql.streaming.metricsEnabled", "true")
+        # Several sources, several watermarks: advance at the pace of the slowest (Spark's default,
+        # set explicitly because correctness depends on it).
+        .config("spark.sql.streaming.multipleWatermarkPolicy", "min")
         .config("spark.ui.port", "4040")
         .getOrCreate()
     )
@@ -99,18 +102,13 @@ def load_reference(spark: SparkSession, cfg: dict) -> tuple[DataFrame, DataFrame
     return assets, users
 
 
-def deduplicate(parsed: DataFrame, watermark: str) -> DataFrame:
+def deduplicate(parsed: DataFrame) -> DataFrame:
     """Valid events only, exactly one copy per event_id.
 
-    Spark remembers each event_id until the event-time watermark passes it, then forgets it,
-    so state stays bounded however long the stream runs.
+    Expects per-source watermarks already applied (see `normalise`). Spark remembers each
+    event_id until the watermark passes it, then forgets it, so state stays bounded.
     """
-    return (
-        parsed.filter(F.col("dq_error").isNull())
-        .drop("dq_error")
-        .withWatermark("event_time", watermark)
-        .dropDuplicatesWithinWatermark(["event_id"])
-    )
+    return parsed.filter(F.col("dq_error").isNull()).drop("dq_error").dropDuplicatesWithinWatermark(["event_id"])
 
 
 def to_kafka(df: DataFrame, key) -> DataFrame:
@@ -124,12 +122,12 @@ def start(cfg: dict, spark: SparkSession):
     k, p, paths = cfg["kafka"], cfg["processing"], cfg["paths"]
     assets, users = load_reference(spark, cfg)
 
-    def parsed() -> DataFrame:
+    def parsed(watermark: str | None = None) -> DataFrame:
         raw = {t: read_raw(spark, cfg, t, topic) for t, topic in k["sources"].items()}
-        return normalise(raw, assets, users, p["local_timezone"], int(p["syslog_year"]))
+        return normalise(raw, assets, users, p["local_timezone"], int(p["syslog_year"]), watermark)
 
     ckpt = Path(paths["checkpoints"])
-    clean = deduplicate(parsed(), p["watermark"]).withColumn("processed_at", F.current_timestamp())
+    clean = deduplicate(parsed(p["watermark"])).withColumn("processed_at", F.current_timestamp())
     q_clean = (
         # Keyed by device, like the raw topics, so per-device order is preserved downstream.
         to_kafka(clean, F.coalesce("src_host", "src_ip", "event_id"))
@@ -156,39 +154,40 @@ def start(cfg: dict, spark: SparkSession):
 
 
 def report(queries, every_s: float = 15.0) -> None:
-    """Print a one-line health summary per query: throughput, batch latency, watermark, state."""
+    """Every `every_s` seconds, one line per query summarising all micro-batches since the last line.
+
+    read/written/dropped are sums over those batches (plus running totals); `took` is the slowest
+    batch, which is what matters for keeping up; watermark and dedup state are the latest values.
+    """
     stop = {"flag": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
-    totals = {q.name: 0 for q in queries}
-    last_batch = {q.name: -1 for q in queries}
+    seen = {q.name: -1 for q in queries}
+    totals = {q.name: {"read": 0, "written": 0, "dropped": 0} for q in queries}
     try:
         while not stop["flag"] and all(q.isActive for q in queries):
             time.sleep(every_s)
             for q in queries:
-                for prog in q.recentProgress:
-                    if prog["batchId"] > last_batch[q.name]:
-                        totals[q.name] += prog["numInputRows"]
-                        last_batch[q.name] = prog["batchId"]
-                prog = q.lastProgress
-                if not prog:
+                new = [p for p in q.recentProgress if p["batchId"] > seen[q.name]]
+                if not new:
                     continue
+                seen[q.name] = new[-1]["batchId"]
+                read = sum(p["numInputRows"] for p in new)
+                written = sum(max(p.get("sink", {}).get("numOutputRows", 0) or 0, 0) for p in new)
+                dropped = sum(op.get("numRowsDroppedByWatermark", 0) for p in new for op in p.get("stateOperators", []))
+                slowest = max(p["durationMs"].get("triggerExecution", 0) for p in new)
+                t = totals[q.name]
+                t["read"], t["written"], t["dropped"] = t["read"] + read, t["written"] + written, t["dropped"] + dropped
+                last = new[-1]
                 line = (
-                    f"[{q.name:<10}] batch {prog['batchId']:>5} | read {prog['numInputRows']:>7,} "
-                    f"| {prog.get('processedRowsPerSecond', 0):>7,.0f} rows/s "
-                    f"| took {prog['durationMs'].get('triggerExecution', 0):>6,} ms "
-                    f"| read total {totals[q.name]:>10,}"
+                    f"[{q.name:<10}] batches {new[0]['batchId']:>4}-{last['batchId']:<4} | read {read:>7,} "
+                    f"| written {written:>7,} | slowest {slowest:>6,} ms "
+                    f"| totals read {t['read']:>9,} written {t['written']:>9,}"
                 )
-                written = prog.get("sink", {}).get("numOutputRows", -1)
-                if written is not None and written >= 0:
-                    line += f" | written {written:,}"
-                wm = prog.get("eventTime", {}).get("watermark")
+                wm = last.get("eventTime", {}).get("watermark")
                 if wm:
                     line += f" | watermark {wm[:19]}"
-                for op in prog.get("stateOperators", []):
-                    line += (
-                        f" | dedup state {op['numRowsTotal']:,} "
-                        f"| dropped late {op.get('numRowsDroppedByWatermark', 0):,}"
-                    )
+                for op in last.get("stateOperators", []):
+                    line += f" | dedup state {op['numRowsTotal']:,} | dropped late {t['dropped']:,}"
                 print(line, flush=True)
     except KeyboardInterrupt:
         pass
