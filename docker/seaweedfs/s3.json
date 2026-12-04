@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "nightswatch",
+      "credentials": [{"accessKey": "nightswatch", "secretKey": "nightswatch-local-only"}],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

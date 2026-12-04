@@ -22,6 +22,12 @@ processing:
   syslog_year: 2026                     # syslog has no year; see README "Design decisions"
   shuffle_partitions: 6                 # match topic partitions, not Spark's default of 200
 
+lake:
+  catalog: lake                         # Spark catalog name: tables are lake.<namespace>.<table>
+  uri: http://iceberg-rest:8181         # Iceberg REST catalog
+  warehouse: s3://warehouse/
+  s3_endpoint: http://seaweedfs:8333
+
 paths:
   schemas: /opt/nightswatch/schemas
   reference: /opt/nightswatch/data/reference

@@ -4,7 +4,7 @@
 
 **A real-time security data platform.** Night's Watch ingests a continuous stream of security telemetry from a simulated 200-person company, cleans and stores it in a lakehouse, and runs behavioural anomaly detection on top to catch attacks as they happen.
 
-> Status: **Stage 2 of 6 complete** — telemetry simulator, streaming backbone and data contracts (Stage 1), and real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2).
+> Status: **Stage 3 of 6 in progress.** Done: telemetry simulator, streaming backbone and data contracts (Stage 1); real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2); lakehouse foundations: S3-compatible storage, Iceberg REST catalog, verified with a smoke test (Stage 3, step 1).
 
 ---
 
@@ -28,7 +28,7 @@ Every attack writes a **ground-truth label** to its own topic. Detection never s
 ## Architecture (target)
 
 ```
-Simulator ──► Redpanda (Kafka API + Schema Registry) ──► Spark Structured Streaming ──► Iceberg lakehouse (MinIO)
+Simulator ──► Redpanda (Kafka API + Schema Registry) ──► Spark Structured Streaming ──► Iceberg lakehouse (SeaweedFS S3)
                     │                                                                        │
                     └── DLQ (contract violations)                         Trino + dbt ◄──────┘
                                                                               │
@@ -38,7 +38,7 @@ Simulator ──► Redpanda (Kafka API + Schema Registry) ──► Spark Struc
                                                         Prometheus + Grafana (throughput, lag, latency)
 ```
 
-**Built so far:** Simulator → Redpanda → Schema Registry (DLQ, ground truth) → Spark Structured Streaming → `nw.events.clean` / `nw.events.quarantine`.
+**Built so far:** Simulator → Redpanda → Schema Registry (DLQ, ground truth) → Spark Structured Streaming → `nw.events.clean` / `nw.events.quarantine`, plus the lakehouse foundations (SeaweedFS + Iceberg REST catalog).
 
 ## Quick start
 
@@ -63,6 +63,7 @@ Other commands (`make help` lists them all):
 | `make test` / `make lint` | Test suite / Ruff |
 | `make test-spark` | Full suite including Spark tests, inside the Spark container |
 | `make stream-stop` / `make stream-reset` | Stop the job (resumable) / reprocess everything from scratch |
+| `make lake-up` / `make lake-smoke` | Start the lakehouse / prove it works |
 | `make down` / `make reset` | Stop (keep data) / stop and wipe everything |
 
 ## Stage 2 — stream processing
@@ -124,6 +125,21 @@ The first live run was perfect. Then the job was restarted against a full day al
 **Fix:** a watermark on **each source before the union**, combined with Spark's `min` policy, so the overall watermark only advances as fast as the slowest source. A regression test reproduces the original failure (a fast and a slow file source, one watermark: data lost) and proves the fix (per-source watermarks: nothing lost).
 
 The output contract is one wide event schema for all four sources (see `UNIFIED_FIELDS` in [`normalize.py`](src/nightswatch/stream/normalize.py)), so detection can ask "what did FIN-L042 do in the last hour?" against a single table.
+
+## Stage 3: the lakehouse
+
+```bash
+make lake-up      # SeaweedFS (S3) + Iceberg REST catalog + `warehouse` bucket
+make lake-smoke   # prove it end to end
+```
+
+| Component | Role |
+|---|---|
+| **SeaweedFS** (`chrislusf/seaweedfs`) | S3-compatible object storage holding every data and metadata file (UI: http://localhost:9333) |
+| **Iceberg REST catalog** (`apache/iceberg-rest-fixture`) | Knows which tables exist and where each table's current metadata is; backed by SQLite on a volume |
+| **Spark + Iceberg 1.10** | Reads and writes tables as `lake.<namespace>.<table>` |
+
+`make lake-smoke` creates a throwaway table and checks, in order: create through the REST catalog, write and read back, day partitioning, files actually stored in S3, time travel to an earlier commit, schema evolution (new column, old rows read as null), `MERGE` as an idempotent upsert, rollback to an earlier snapshot, and that snapshot history is kept. **9/9 pass.**
 
 ## Topics
 
@@ -189,14 +205,22 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes will be idempotent in Stage 3.
 - **Known limitation:** the Avro schema ID in each message is ignored. Spark decodes with the schema file in `schemas/`. That's fine while schemas are stable; Stage 3 introduces schema evolution and this becomes a registry lookup.
 
+**Stage 3**
+
+- **SeaweedFS, not MinIO:** MinIO's community edition stopped shipping images and binaries in October 2025 and has since been archived, so `docker pull minio/minio` no longer works and it gets no security fixes. SeaweedFS is actively maintained, S3-compatible and light enough for a laptop.
+- **A REST catalog, not a Hadoop/filesystem catalog:** the REST protocol is what Spark, Trino, Flink and PyIceberg all speak, so Stage 4's Trino reads the same tables with no extra setup. Commits are atomic in the catalog, not reliant on S3 rename semantics.
+- **One list of JVM dependencies:** Kafka, Avro, Iceberg and the AWS bundle are declared once (`SPARK_PACKAGES` in the Dockerfile) and resolved at build time, so the containers start offline and versions can't drift between the job and the tools.
+- **Don't race the catalog:** the REST catalog is a JVM that takes a few seconds to start, so every Spark entry point waits for `/v1/config` before connecting instead of crashing.
+- **Credentials:** the S3 key in `docker/seaweedfs/s3.json` and `docker-compose.yml` is a fixed, local-only development credential for a service bound to `127.0.0.1`. It isn't a secret and isn't used anywhere else.
+
 ## Roadmap
 
 | Stage | Focus | Status |
 |---|---|---|
 | 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
-| 3 | Iceberg lakehouse on MinIO: bronze/silver/gold, partitioning, time travel, schema evolution | Next |
-| 4 | dbt models + tests on Trino, Airflow orchestration and backfills | |
+| 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, schema evolution, compaction | In progress (foundations done) |
+| 4 | dbt models + tests on Trino (gold layer), Airflow orchestration and backfills | |
 | 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
 
@@ -205,12 +229,14 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 ```
 config/simulation.yaml      every simulation knob
 config/pipeline.yaml        stream-processing settings (watermark, trigger, timezone…)
-docker/spark/               Spark 3.5 image with Kafka + Avro connectors baked in
+docker/spark/               Spark 3.5 image with Kafka, Avro and Iceberg jars baked in
+docker/seaweedfs/           S3 identity for local object storage
 scenarios/                  demo.yaml (scripted attacks), quiet.yaml (no attacks)
 schemas/*.avsc              Avro data contracts
 scripts/create_topics.sh    topic creation (run by the topic-init container)
 src/nightswatch/simulator/  company, behaviour, attacks, chaos, sinks, engine, CLI, reference export
 src/nightswatch/stream/     normalize.py (transformations), job.py (the streaming job)
+src/nightswatch/lake/       catalog.py (Spark + Iceberg wiring), smoke.py (lakehouse smoke test)
 src/nightswatch/tools/      peek (read topics back), verify_stage2 (raw vs clean proof)
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
 .github/workflows/ci.yml    GitHub Actions: lint + full test suite incl. Spark on every push

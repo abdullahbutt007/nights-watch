@@ -3,7 +3,8 @@ PY ?= .venv/bin/python
 
 .DEFAULT_GOAL := help
 .PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
-	reference build stream stream-logs stream-stop stream-reset verify test-spark
+	reference build stream stream-logs stream-stop stream-reset verify test-spark \
+	lake-up lake-smoke
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
@@ -22,7 +23,7 @@ up: ## Start Redpanda + Console and create topics
 down: ## Stop everything (data is kept)
 	docker compose --profile stream down
 
-reset: ## Stop everything AND delete all stored events + stream checkpoints
+reset: ## Stop everything AND delete all stored data: events, checkpoints, lakehouse tables
 	docker compose --profile stream down -v
 	rm -f data/ground_truth/attacks.jsonl
 
@@ -84,3 +85,12 @@ verify: ## Prove Stage 2: compare every raw event with the clean output
 
 test-spark: ## Run the full test suite (incl. Spark tests) inside the Spark container
 	docker compose --profile stream run --rm --no-deps spark-stream python3 -m pytest -q -p no:cacheprovider tests
+
+# ---------------------------------------------------------------- Stage 3: lakehouse
+lake-up: ## Start the lakehouse: SeaweedFS (S3) + Iceberg REST catalog, and create the bucket
+	docker compose --profile stream up -d seaweedfs lake-init iceberg-rest
+	@docker compose --profile stream logs lake-init | tail -n 2
+	@echo "SeaweedFS UI: http://localhost:9333"
+
+lake-smoke: lake-up ## Prove the lakehouse works: create, write, time travel, evolve, merge, rollback
+	docker compose --profile stream run --rm --no-deps spark-stream python3 -m nightswatch.lake.smoke

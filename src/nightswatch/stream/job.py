@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
 import time
 from pathlib import Path
@@ -22,14 +21,8 @@ from pyspark.sql import functions as F
 from pyspark.sql.avro.functions import from_avro
 
 from ..config import PROJECT_ROOT, SCHEMA_FILES
+from ..lake.catalog import lake_session
 from .normalize import normalise
-
-SPARK_PACKAGES = ",".join(
-    [
-        "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8",
-        "org.apache.spark:spark-avro_2.12:3.5.8",
-    ]
-)
 
 
 def load_pipeline_config(path: str | None = None) -> dict:
@@ -39,25 +32,21 @@ def load_pipeline_config(path: str | None = None) -> dict:
 
 def build_spark(cfg: dict) -> SparkSession:
     p = cfg["processing"]
-    return (
-        SparkSession.builder.appName("nightswatch-stage2")
-        .master(os.environ.get("SPARK_MASTER", "local[4]"))
-        .config("spark.driver.memory", os.environ.get("SPARK_DRIVER_MEMORY", "2g"))
-        .config("spark.jars.packages", SPARK_PACKAGES)
-        .config("spark.jars.ivy", os.environ.get("SPARK_IVY_DIR", "/opt/ivy"))
-        .config("spark.sql.session.timeZone", "UTC")
-        .config("spark.sql.shuffle.partitions", str(p["shuffle_partitions"]))
-        # RocksDB keeps the dedup state off the JVM heap — the production choice for big state.
-        .config(
-            "spark.sql.streaming.stateStore.providerClass",
-            "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
-        )
-        .config("spark.sql.streaming.metricsEnabled", "true")
-        # Several sources, several watermarks: advance at the pace of the slowest (Spark's default,
-        # set explicitly because correctness depends on it).
-        .config("spark.sql.streaming.multipleWatermarkPolicy", "min")
-        .config("spark.ui.port", "4040")
-        .getOrCreate()
+    return lake_session(
+        cfg,
+        "nightswatch-stream",
+        extra={
+            "spark.sql.shuffle.partitions": str(p["shuffle_partitions"]),
+            # RocksDB keeps the dedup state off the JVM heap — the production choice for big state.
+            "spark.sql.streaming.stateStore.providerClass": (
+                "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+            ),
+            "spark.sql.streaming.metricsEnabled": "true",
+            # Several sources, several watermarks: advance at the pace of the slowest (Spark's
+            # default, set explicitly because correctness depends on it).
+            "spark.sql.streaming.multipleWatermarkPolicy": "min",
+            "spark.ui.port": "4040",
+        },
     )
 
 
@@ -208,7 +197,6 @@ def main(argv=None) -> int:
 
     cfg = load_pipeline_config(args.config)
     spark = build_spark(cfg)
-    spark.sparkContext.setLogLevel("WARN")
     queries = start(cfg, spark)
     print(
         f"Streaming: {', '.join(cfg['kafka']['sources'].values())} -> "

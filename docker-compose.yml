@@ -1,6 +1,7 @@
 # Night's Watch — Stage 1 infrastructure
 # Always on:   Redpanda (Kafka-compatible broker + Schema Registry), Redpanda Console.
-# Profiles:    stream -> Spark Structured Streaming job (Stage 2)   e.g. `make stream`
+# Profiles:    stream -> Spark Structured Streaming job (Stage 2) + lakehouse storage and
+#                        Iceberg catalog (Stage 3)                      e.g. `make stream`
 # Later stages add MinIO, Iceberg REST catalog, Trino, Airflow, Grafana — each behind a profile,
 # so only what you're working on uses memory.
 #
@@ -13,6 +14,9 @@
 #   19644  Admin API
 #   8085   Redpanda Console  ->  http://localhost:8085
 #   4040   Spark UI          ->  http://localhost:4040  (while `make stream` runs)
+#   8333   SeaweedFS S3 API  (the lakehouse's object storage)
+#   9333   SeaweedFS UI      ->  http://localhost:9333
+#   8181   Iceberg REST catalog
 #          (kept off 8080 on purpose: Airflow's web UI will want 8080 in Stage 4)
 
 name: nights-watch
@@ -94,6 +98,81 @@ services:
         limits:
           memory: 256M
 
+  # ---------------------------------------------------------------- Stage 3: lakehouse
+  # S3-compatible object storage. (MinIO's community edition is no longer distributed as images
+  # and is unmaintained, so SeaweedFS takes its place.)
+  seaweedfs:
+    profiles: ["stream"]
+    image: chrislusf/seaweedfs:${SEAWEEDFS_TAG:-4.39}
+    container_name: nw-seaweedfs
+    command: server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -master.volumeSizeLimitMB=256
+    ports:
+      - "127.0.0.1:8333:8333"
+      - "127.0.0.1:9333:9333"
+    volumes:
+      - seaweedfs-data:/data
+      - ./docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # One-shot: create the `warehouse` bucket (idempotent).
+  lake-init:
+    profiles: ["stream"]
+    image: amazon/aws-cli:latest
+    container_name: nw-lake-init
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    environment: &s3-creds
+      AWS_ACCESS_KEY_ID: nightswatch
+      AWS_SECRET_ACCESS_KEY: nightswatch-local-only
+      AWS_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+        aws --endpoint-url http://seaweedfs:8333 s3api head-bucket --bucket warehouse 2>/dev/null && echo "bucket warehouse: exists" && exit 0;
+        aws --endpoint-url http://seaweedfs:8333 s3 mb s3://warehouse && echo "bucket warehouse: created" && exit 0;
+        sleep 2; done; echo "could not create bucket" && exit 1
+    restart: "no"
+
+  # Iceberg REST catalog (official Apache image). Table metadata pointers live in a SQLite file on
+  # a volume; table data + metadata files live in SeaweedFS.
+  iceberg-rest:
+    profiles: ["stream"]
+    image: apache/iceberg-rest-fixture:1.10.1
+    container_name: nw-iceberg-rest
+    user: root
+    depends_on:
+      lake-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3-creds
+      CATALOG_CATALOG__IMPL: org.apache.iceberg.jdbc.JdbcCatalog
+      CATALOG_URI: jdbc:sqlite:file:/catalog/iceberg_catalog.db
+      CATALOG_JDBC_USER: nightswatch
+      CATALOG_JDBC_PASSWORD: nightswatch
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports:
+      - "127.0.0.1:8181:8181"
+    volumes:
+      - iceberg-catalog:/catalog
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
   spark-stream:
     profiles: ["stream"]
     build: ./docker/spark
@@ -102,9 +181,12 @@ services:
     depends_on:
       redpanda:
         condition: service_healthy
+      iceberg-rest:
+        condition: service_started
     command: ["python3", "-m", "nightswatch.stream.job"]
     environment:
-      SPARK_DRIVER_MEMORY: 2g
+      <<: *s3-creds
+      SPARK_DRIVER_MEMORY: 2560m
       SPARK_MASTER: local[4]
     ports:
       - "127.0.0.1:4040:4040"
@@ -120,8 +202,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 3G
+          memory: 4G
 
 volumes:
   redpanda-data:
   spark-checkpoints:
+  seaweedfs-data:
+  iceberg-catalog:
