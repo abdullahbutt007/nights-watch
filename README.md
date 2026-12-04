@@ -4,7 +4,7 @@
 
 **A real-time security data platform.** Night's Watch ingests a continuous stream of security telemetry from a simulated 200-person company, cleans and stores it in a lakehouse, and runs behavioural anomaly detection on top to catch attacks as they happen.
 
-> Status: **Stage 2 of 6** — telemetry simulator, streaming backbone and data contracts (Stage 1), and real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2).
+> Status: **Stage 2 of 6 complete** — telemetry simulator, streaming backbone and data contracts (Stage 1), and real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2).
 
 ---
 
@@ -104,6 +104,16 @@ What the job does to every event, in one pass:
 | Timestamps normalised | epoch 314,063 · syslog 192,872 · naive local 36,048 · ISO 6,105 |
 
 All seven checks pass: nothing missing, no duplicates, nothing invented, every timestamp parsed to UTC, every username and hostname canonical, and every internal IP resolved to a device.
+
+### Performance (MacBook Air M4, Spark `local[4]`, 3 GB container)
+
+| Scenario | Result |
+|---|---|
+| **Live**, demo at 120× speed | Keeps pace with ~2,300 events/s at peak, 5 s micro-batches |
+| **Backlog replay**: a full day already in Kafka, processed from scratch | **551,773 events in under 30 s (~18k events/s)**, 0 dropped, 549,088 written, identical to the live run |
+| Dedup state | ~58k ids live; peaks at ~220k during a backlog (per-source watermarks wait for the slowest topic), back to <1k once caught up |
+
+Tuning that mattered: the quarantine query originally ran on the same 5 s trigger as the clean one and spent ~2.6 s per batch re-parsing the whole stream to find almost nothing. With the clean query at 4.7–4.9 s per 5 s batch, it was close to falling behind. Moving quarantine to a 60 s trigger and giving Spark a fourth core removed that contention.
 
 ### A bug found in production-style testing: backlog replay dropped data
 
