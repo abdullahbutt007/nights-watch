@@ -1,0 +1,4 @@
+# No attacks at all — pure baseline. Useful for training/measuring false positives later.
+attacks:
+  per_sim_day: 0
+  scripted: []

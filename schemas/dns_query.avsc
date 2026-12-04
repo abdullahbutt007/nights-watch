@@ -1,0 +1,16 @@
+{
+  "type": "record",
+  "name": "DnsQuery",
+  "namespace": "nightswatch.raw",
+  "doc": "Raw DNS resolver log. Timestamp in syslog style without year or timezone, e.g. 'Dec  4 09:13:22'.",
+  "fields": [
+    {"name": "event_id", "type": "string"},
+    {"name": "ts", "type": "string"},
+    {"name": "resolver", "type": "string"},
+    {"name": "client_ip", "type": "string"},
+    {"name": "query", "type": "string"},
+    {"name": "qtype", "type": "string", "doc": "A | AAAA | TXT | MX | CNAME"},
+    {"name": "rcode", "type": "string", "doc": "NOERROR | NXDOMAIN | SERVFAIL"},
+    {"name": "answer", "type": ["null", "string"], "default": null}
+  ]
+}

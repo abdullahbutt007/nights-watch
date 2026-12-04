@@ -1,0 +1,125 @@
+# Night's Watch — Stage 1 infrastructure
+# Always on:   Redpanda (Kafka-compatible broker + Schema Registry), Redpanda Console.
+# Profiles:    stream -> Spark Structured Streaming job (Stage 2)   e.g. `make stream`
+# Later stages add MinIO, Iceberg REST catalog, Trino, Airflow, Grafana — each behind a profile,
+# so only what you're working on uses memory.
+#
+# Ports on your Mac (bound to 127.0.0.1 only — not reachable from other devices on your Wi-Fi):
+#   19092  Kafka API (use this from Python on the host)
+#   18081  Schema Registry
+#   18082  HTTP Proxy
+#   19644  Admin API
+#   8085   Redpanda Console  ->  http://localhost:8085
+#   4040   Spark UI          ->  http://localhost:4040  (while `make stream` runs)
+#          (kept off 8080 on purpose: Airflow's web UI will want 8080 in Stage 4)
+
+name: nights-watch
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    container_name: nw-redpanda
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --smp 1
+      - --memory 1G
+      - --default-log-level=warn
+    ports:
+      - "127.0.0.1:18081:18081"
+      - "127.0.0.1:18082:18082"
+      - "127.0.0.1:19092:19092"
+      - "127.0.0.1:19644:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  # One-shot job: creates the topics with the right partitions/retention, then exits.
+  topic-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    container_name: nw-topic-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/scripts/create_topics.sh"]
+    environment:
+      RPK_BROKERS: redpanda:9092
+    volumes:
+      - ./scripts/create_topics.sh:/scripts/create_topics.sh:ro
+    restart: "no"
+
+  console:
+    image: docker.redpanda.com/redpandadata/console:v2.7.2
+    container_name: nw-console
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command: -c 'echo "$$CONSOLE_CONFIG_FILE" > /tmp/config.yml; /app/console'
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+      CONSOLE_CONFIG_FILE: |
+        kafka:
+          brokers: ["redpanda:9092"]
+          schemaRegistry:
+            enabled: true
+            urls: ["http://redpanda:8081"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://redpanda:9644"]
+    ports:
+      - "127.0.0.1:8085:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  spark-stream:
+    profiles: ["stream"]
+    build: ./docker/spark
+    image: nightswatch/spark:3.5.8
+    container_name: nw-spark-stream
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["python3", "-m", "nightswatch.stream.job"]
+    environment:
+      SPARK_DRIVER_MEMORY: 2g
+      SPARK_MASTER: local[3]
+    ports:
+      - "127.0.0.1:4040:4040"
+    volumes:
+      - ./src:/opt/nightswatch/src:ro
+      - ./config:/opt/nightswatch/config:ro
+      - ./schemas:/opt/nightswatch/schemas:ro
+      - ./tests:/opt/nightswatch/tests:ro
+      - ./scenarios:/opt/nightswatch/scenarios:ro
+      - ./data/reference:/opt/nightswatch/data/reference:ro
+      - spark-checkpoints:/opt/nightswatch/checkpoints
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+
+volumes:
+  redpanda-data:
+  spark-checkpoints:

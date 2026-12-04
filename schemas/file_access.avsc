@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "FileAccess",
+  "namespace": "nightswatch.raw",
+  "doc": "Raw file-server audit log. Timestamp is naive ISO-8601 (no timezone) in local server time.",
+  "fields": [
+    {"name": "event_id", "type": "string"},
+    {"name": "ts", "type": "string"},
+    {"name": "server", "type": "string"},
+    {"name": "user", "type": "string"},
+    {"name": "client_host", "type": "string"},
+    {"name": "share", "type": "string"},
+    {"name": "path", "type": "string"},
+    {"name": "action", "type": "string", "doc": "READ | WRITE | DELETE | RENAME"},
+    {"name": "bytes", "type": "long"}
+  ]
+}

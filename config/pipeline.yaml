@@ -1,0 +1,27 @@
+# Night's Watch — Stage 2 stream-processing settings (Spark Structured Streaming).
+
+kafka:
+  bootstrap_servers: redpanda:9092      # address inside the Docker network
+  starting_offsets: earliest            # first run only; after that the checkpoint decides
+  max_offsets_per_trigger: 60000        # cap per micro-batch so a backlog can't blow up memory
+  sources:
+    auth: nw.raw.auth
+    network: nw.raw.network
+    dns: nw.raw.dns
+    file: nw.raw.file
+  sinks:
+    clean: nw.events.clean
+    quarantine: nw.events.quarantine
+
+processing:
+  trigger: 5 seconds                    # micro-batch interval
+  watermark: 20 minutes                 # how long (in event time) we wait for stragglers;
+                                        # simulator delivers events up to 15 minutes late
+  local_timezone: Europe/London         # for log sources that write local time with no offset
+  syslog_year: 2026                     # syslog has no year; see README "Design decisions"
+  shuffle_partitions: 6                 # match topic partitions, not Spark's default of 200
+
+paths:
+  schemas: /opt/nightswatch/schemas
+  reference: /opt/nightswatch/data/reference
+  checkpoints: /opt/nightswatch/checkpoints

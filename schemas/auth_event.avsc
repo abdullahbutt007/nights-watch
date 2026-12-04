@@ -1,0 +1,19 @@
+{
+  "type": "record",
+  "name": "AuthEvent",
+  "namespace": "nightswatch.raw",
+  "doc": "Raw authentication log from the domain controller, VPN gateway or SSH bastion. Timestamps arrive as raw strings in source-specific formats; Stage 2 normalises them.",
+  "fields": [
+    {"name": "event_id", "type": "string"},
+    {"name": "ts", "type": "string", "doc": "Raw timestamp, ISO-8601 with offset (DC/VPN) or syslog style (bastion)"},
+    {"name": "log_source", "type": "string", "doc": "dc01 | vpn-gw01 | bastion01"},
+    {"name": "user", "type": ["null", "string"], "default": null, "doc": "Username; casing and domain prefix vary by source (e.g. MERIDIAN\\\\jsmith vs jsmith)"},
+    {"name": "src_ip", "type": "string"},
+    {"name": "src_host", "type": ["null", "string"], "default": null},
+    {"name": "dest_host", "type": "string"},
+    {"name": "auth_method", "type": "string", "doc": "kerberos | ntlm | vpn | ssh"},
+    {"name": "outcome", "type": "string", "doc": "SUCCESS | FAILURE"},
+    {"name": "failure_reason", "type": ["null", "string"], "default": null},
+    {"name": "session_id", "type": ["null", "string"], "default": null}
+  ]
+}

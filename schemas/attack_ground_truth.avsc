@@ -1,0 +1,16 @@
+{
+  "type": "record",
+  "name": "AttackGroundTruth",
+  "namespace": "nightswatch.truth",
+  "doc": "Label for an injected attack. Never read by detection; used only to evaluate it.",
+  "fields": [
+    {"name": "attack_id", "type": "string"},
+    {"name": "attack_type", "type": "string", "doc": "brute_force | insider_exfil | lateral_movement | dns_beaconing"},
+    {"name": "start_ts_ms", "type": "long"},
+    {"name": "end_ts_ms", "type": "long"},
+    {"name": "actor", "type": "string", "doc": "Attacking IP, user or compromised host"},
+    {"name": "targets", "type": {"type": "array", "items": "string"}},
+    {"name": "event_count", "type": "int"},
+    {"name": "description", "type": "string"}
+  ]
+}

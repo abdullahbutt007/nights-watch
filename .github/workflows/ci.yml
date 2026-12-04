@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install "ruff>=0.6"
+      - run: ruff check src tests
+      - run: ruff format --check src tests
+
+  test:
+    name: Tests (simulator + Spark streaming)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install
+        run: pip install -e ".[dev,spark]"
+      - name: Contracts are valid Avro
+        run: python -c "import json,glob,fastavro; [fastavro.parse_schema(json.load(open(f))) for f in glob.glob('schemas/*.avsc')]; print('ok')"
+      - name: Simulator smoke test (one simulated day, no Kafka)
+        run: python -m nightswatch.simulator --sink null --duration 24h --speed 0
+      - name: Test suite (incl. Spark normalisation + streaming dedup)
+        run: pytest -q

@@ -1,0 +1,86 @@
+# Night's Watch — common commands. Run `make help` to see them all.
+PY ?= .venv/bin/python
+
+.DEFAULT_GOAL := help
+.PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
+	reference build stream stream-logs stream-stop stream-reset verify test-spark
+
+help: ## Show this help
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
+
+setup: ## Create .venv and install the project + dev tools
+	python3 -m venv .venv
+	$(PY) -m pip install --upgrade pip
+	$(PY) -m pip install -e ".[dev]"
+
+up: ## Start Redpanda + Console and create topics
+	docker compose up -d
+	@echo "Waiting for topics..."; docker compose wait topic-init >/dev/null 2>&1 || true
+	@docker compose logs topic-init | tail -n 10
+	@echo "Console: http://localhost:8085"
+
+down: ## Stop everything (data is kept)
+	docker compose --profile stream down
+
+reset: ## Stop everything AND delete all stored events + stream checkpoints
+	docker compose --profile stream down -v
+	rm -f data/ground_truth/attacks.jsonl
+
+status: ## Show containers and topic sizes
+	docker compose ps
+	docker exec nw-redpanda rpk topic list
+
+topics: ## (Re)create topics
+	docker compose run --rm topic-init
+
+simulate: ## Live stream: 8 sim-hours at 60x (1 sim-minute per second) with random attacks
+	$(PY) -m nightswatch.simulator --sink kafka --duration 8h --speed 60
+
+demo: ## Scripted demo day: one of each attack type, streamed at 120x
+	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/demo.yaml --duration 20h --speed 120
+
+sample: ## No Kafka needed: write one simulated day to data/sample/*.jsonl
+	$(PY) -m nightswatch.simulator --sink jsonl --duration 24h --speed 0
+
+bench: ## Max producer throughput into Redpanda (one sim-day, as fast as possible)
+	$(PY) -m nightswatch.simulator --sink kafka --duration 24h --speed 0
+
+peek: ## Read records back: make peek TOPIC=nw.raw.auth N=3
+	$(PY) -m nightswatch.tools.peek $(or $(TOPIC),nw.raw.auth) -n $(or $(N),3)
+
+test: ## Run the test suite
+	$(PY) -m pytest -q
+
+lint: ## Lint + format check
+	$(PY) -m ruff check src tests
+	$(PY) -m ruff format --check src tests
+
+# ---------------------------------------------------------------- Stage 2: stream processing
+reference: ## Export the asset inventory + staff directory used for enrichment
+	$(PY) -m nightswatch.simulator.reference
+
+build: ## Build the Spark image (first time ~3-5 min: downloads Spark + connector jars)
+	docker compose --profile stream build spark-stream
+
+stream: reference ## Start the Spark streaming job in the background, then follow its log
+	docker compose --profile stream up -d --build spark-stream
+	@echo "Spark UI: http://localhost:4040  —  Ctrl+C stops following the log (the job keeps running)"
+	docker compose logs -f spark-stream
+
+stream-logs: ## Follow the streaming job's log
+	docker compose logs -f spark-stream
+
+stream-stop: ## Stop the streaming job (progress is checkpointed)
+	docker compose --profile stream stop spark-stream
+
+stream-reset: ## Stop the job, forget its progress and empty the output topics (reprocess from scratch)
+	docker compose --profile stream rm -sf spark-stream
+	docker volume rm -f nights-watch_spark-checkpoints
+	docker exec nw-redpanda rpk topic delete nw.events.clean nw.events.quarantine || true
+	docker compose run --rm topic-init
+
+verify: ## Prove Stage 2: compare every raw event with the clean output
+	$(PY) -m nightswatch.tools.verify_stage2
+
+test-spark: ## Run the full test suite (incl. Spark tests) inside the Spark container
+	docker compose --profile stream run --rm --no-deps spark-stream python3 -m pytest -q -p no:cacheprovider tests

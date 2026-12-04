@@ -1,0 +1,12 @@
+# Demo scenario: one of each attack type in a single simulated day, at realistic times.
+# Run:  make demo     (or: python -m nightswatch.simulator --scenario scenarios/demo.yaml --duration 20h)
+simulation:
+  start: "2026-12-07T00:00:00"     # Monday, midnight
+  seed: 7
+attacks:
+  per_sim_day: 0                   # no random attacks — only the script below
+  scripted:
+    - {type: insider_exfil,    at: "2026-12-07T01:20:00"}   # hides under the 01:00 backup window
+    - {type: brute_force,      at: "2026-12-07T03:10:00"}
+    - {type: lateral_movement, at: "2026-12-07T10:30:00"}
+    - {type: dns_beaconing,    at: "2026-12-07T14:00:00"}

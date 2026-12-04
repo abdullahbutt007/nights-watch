@@ -1,0 +1,34 @@
+[project]
+name = "nightswatch"
+version = "0.1.0"
+description = "Night's Watch — a real-time security data platform"
+requires-python = ">=3.10"
+dependencies = [
+    "confluent-kafka[avro,schemaregistry]>=2.6",
+    "fastavro>=1.9",
+    "Faker>=30.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+spark = ["pyspark==3.5.*"]   # tests only; the job itself runs in the Spark container
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"  # the Spark image runs Python 3.10
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4"]
+ignore = ["SIM115"]  # JsonlSink keeps files open for the life of the run and closes them in close()

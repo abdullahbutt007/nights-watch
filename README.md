@@ -1,0 +1,182 @@
+# Night's Watch
+
+[![CI](https://github.com/abdullahbutt007/nights-watch/actions/workflows/ci.yml/badge.svg)](https://github.com/abdullahbutt007/nights-watch/actions/workflows/ci.yml)
+
+**A real-time security data platform.** Night's Watch ingests a continuous stream of security telemetry from a simulated 200-person company, cleans and stores it in a lakehouse, and runs behavioural anomaly detection on top to catch attacks as they happen.
+
+> Status: **Stage 2 of 6** — telemetry simulator, streaming backbone and data contracts (Stage 1), and real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2).
+
+---
+
+## The scenario
+
+**Meridian Logistics** is a fictional UK logistics firm: 200 employees across Finance, Engineering, Sales, HR and Operations, each with a laptop, plus 16 servers (domain controller, file server, payroll, Git, CRM, VPN gateway, backups…).
+
+Everyone behaves like real people: staggered start times, lunch dips, hybrid workers on the VPN, a few night owls, payroll traffic on Fridays, a nightly backup that moves hundreds of MB at 01:00. That normal behaviour is the **baseline**.
+
+Then attacks are quietly injected into the stream:
+
+| Attack | What it looks like in the data |
+|---|---|
+| `brute_force` | An external IP fires 15–45 failed VPN logins a minute at one account; sometimes it gets in |
+| `insider_exfil` | An employee bulk-reads file shares they never normally touch, at night, and uploads hundreds of MB to an external site — timed to hide under the backup window |
+| `lateral_movement` | A compromised laptop scans internal hosts on SMB/RDP/SSH and tries harvested credentials over NTLM |
+| `dns_beaconing` | Malware phones home every ~60 s via random-looking DNS lookups — day and night |
+
+Every attack writes a **ground-truth label** to its own topic. Detection never sees it; it exists so we can measure precision and recall honestly in Stage 5.
+
+## Architecture (target)
+
+```
+Simulator ──► Redpanda (Kafka API + Schema Registry) ──► Spark Structured Streaming ──► Iceberg lakehouse (MinIO)
+                    │                                                                        │
+                    └── DLQ (contract violations)                         Trino + dbt ◄──────┘
+                                                                              │
+                                              Airflow (baselines, compaction, backfills)
+                                                                              │
+                                     Detection ──► alerts topic ──► Threat dashboard + incident summaries
+                                                        Prometheus + Grafana (throughput, lag, latency)
+```
+
+**Built so far:** Simulator → Redpanda → Schema Registry (DLQ, ground truth) → Spark Structured Streaming → `nw.events.clean` / `nw.events.quarantine`.
+
+## Quick start
+
+Prerequisites: Docker Desktop (or OrbStack), Python 3.11+, `make`.
+
+```bash
+make setup      # create .venv and install dependencies
+make up         # start Redpanda + Console, create topics
+make demo       # stream a scripted day with one of each attack type
+```
+
+Open **http://localhost:8085** (Redpanda Console) to watch messages land, browse schemas and see consumer lag.
+
+Other commands (`make help` lists them all):
+
+| Command | What it does |
+|---|---|
+| `make simulate` | 8 simulated hours at 60× speed with random attacks |
+| `make sample` | No Docker needed — writes a simulated day to `data/sample/*.jsonl` |
+| `make bench` | Pushes a full simulated day into Redpanda as fast as possible |
+| `make peek TOPIC=nw.raw.auth N=3` | Reads records back, decoded via the Schema Registry |
+| `make test` / `make lint` | Test suite / Ruff |
+| `make test-spark` | Full suite including Spark tests, inside the Spark container |
+| `make stream-stop` / `make stream-reset` | Stop the job (resumable) / reprocess everything from scratch |
+| `make down` / `make reset` | Stop (keep data) / stop and wipe everything |
+
+## Stage 2 — stream processing
+
+```bash
+make build      # once: builds the Spark image (~1 GB download the first time)
+make stream     # starts the Spark job and follows its log (Ctrl+C stops following, not the job)
+make demo       # in another terminal tab: stream a day of telemetry through it
+make verify     # prove it: compares every raw event with the clean output
+```
+
+Spark UI while it runs: **http://localhost:4040** (Structured Streaming tab shows input rate, batch duration and state).
+
+What the job does to every event, in one pass:
+
+| Problem in the raw data | What Spark does |
+|---|---|
+| Confluent-framed Avro | Strips the 5-byte header, decodes with `from_avro` (permissive: undecodable → quarantine) |
+| 4 timestamp formats | Detects the format **from the value itself**, converts all to UTC (local-time sources via `Europe/London`, so BST is handled) |
+| `MERIDIAN\JTAYLOR`, `jtaylor@meridian.local`, `Jtaylor` | One canonical username: `jtaylor` |
+| `fin-l042.meridian.local`, missing hostnames | Resolved from the **IP** via the asset inventory → `FIN-L042` |
+| No context | Enriched with device type, owner, department, internal/external, known/unknown user |
+| Duplicates | `dropDuplicatesWithinWatermark(event_id)` with RocksDB state |
+| Late, out-of-order events | 20-minute event-time watermark; late events are kept, not dropped |
+| Anything still untrustworthy | Routed to `nw.events.quarantine` with a `dq_error` reason |
+
+The output contract is one wide event schema for all four sources (see `UNIFIED_FIELDS` in [`normalize.py`](src/nightswatch/stream/normalize.py)), so detection can ask "what did FIN-L042 do in the last hour?" against a single table.
+
+## Topics
+
+| Topic | Partitions | Key | Contents |
+|---|---|---|---|
+| `nw.raw.auth` | 6 | device / source IP | Domain controller, VPN and SSH bastion logins |
+| `nw.raw.network` | 6 | device / source IP | Firewall flow summaries |
+| `nw.raw.dns` | 6 | device / client IP | DNS resolver queries |
+| `nw.raw.file` | 6 | device | File-server audit log |
+| `nw.ground_truth.attacks` | 1 | attack id | Labels for injected attacks (kept forever) |
+| `nw.dlq` | 1 | device | Records that broke their schema contract, with the reason in a header |
+| `nw.events.clean` | 6 | device | Stage 2 output: normalised, enriched, deduplicated events (JSON) |
+| `nw.events.quarantine` | 1 | source topic | Stage 2 rejects, with `dq_error` |
+
+Keys are the device, so every event from one machine lands on the same partition **in order** — which per-device behavioural baselines rely on.
+
+## Data contracts
+
+Each raw stream has an Avro schema in [`schemas/`](schemas/), registered in the Schema Registry on first produce. The producer validates every record against its contract **before** sending: anything that fails goes to `nw.dlq` instead of poisoning the topic.
+
+The raw data is deliberately messy, because real telemetry is:
+
+| Problem | Example | Handled in |
+|---|---|---|
+| 4 timestamp formats | ISO+offset, epoch millis, `Dec  7 08:03:12` (no year/zone), naive local | Stage 2 |
+| Inconsistent identities | `MERIDIAN\JTAYLOR`, `jtaylor@meridian.local`, `Jtaylor` | Stage 2 |
+| Inconsistent / missing hostnames | `FIN-L042`, `fin-l042.meridian.local`, null | Stage 2 |
+| Late, out-of-order events | ~2 % delivered 1–15 minutes late | Stage 2 (watermarks) |
+| Duplicates | ~0.5 % delivered twice with the same `event_id` | Stage 2 (dedup) |
+| Contract violations | ~0.1 % with wrong types / missing fields | Stage 1 (DLQ) |
+
+All rates are configurable in [`config/simulation.yaml`](config/simulation.yaml).
+
+## Volume
+
+One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, auth 1 %). Peak load is ~1,500 events per simulated minute, so:
+
+- `--speed 60` (1 sim-minute per second) → ~1,500 events/s at peak
+- `--speed 0` → as fast as the producer can go (`make bench`)
+- `--rate-scale 5` → five times the traffic for load testing
+
+## Design decisions
+
+- **Redpanda over Apache Kafka:** same Kafka API and client libraries, a single binary with a built-in Schema Registry, and far lighter on a laptop. Swapping to Kafka is a config change.
+- **Avro + Schema Registry:** compact binary encoding, enforced contracts and managed schema evolution, all of which matter once a new log type appears (Stage 3).
+- **Validate before produce, with a DLQ:** a bad record should never block or corrupt the stream, and nothing is silently dropped. Each rejection is kept with its reason so it can be replayed.
+- **Idempotent producer, `acks=all`:** retries can't create duplicates, so any duplicates downstream are genuine upstream duplicates, which is exactly what Stage 2 must handle.
+- **Keyed by device:** preserves per-device ordering across partitions.
+- **Deterministic seed:** the same seed produces the same company and the same day, which makes tests and demos reproducible.
+- **Ground truth on its own topic:** evaluation data is kept physically separate from detection inputs.
+
+**Stage 2**
+
+- **Pure transformation functions, tested in batch:** `normalize.py` is DataFrame-in, DataFrame-out, so the same code runs in the stream and in unit tests. A separate test runs the real streaming path (file source → watermark → dedup) across multiple micro-batches.
+- **Detect timestamp format from the value, not the source name:** if a source changes its format, nothing breaks. Unknown formats are quarantined rather than guessed.
+- **Syslog has no year:** in production you'd infer it from ingest time (handling the December → January rollover). Here simulated time ≠ wall-clock time, so the year is pinned in `config/pipeline.yaml`, a deliberate, documented trade-off.
+- **IP before hostname:** hostnames are missing ~40% of the time and inconsistently formatted. The IP, checked against the asset inventory, is the reliable identity.
+- **Reference data as broadcast joins:** ~280 assets and 200 users is tiny, so every executor gets a copy and the stream never shuffles for enrichment. In a real company this would come from a CMDB or HR feed. Here it's exported from the simulator's company model (fixed company seed, so it matches every run).
+- **Watermark = 20 min:** the simulator delivers events up to 15 minutes late. The watermark is set above that, so nothing legitimate is dropped (verified: `numRowsDroppedByWatermark = 0`), while dedup state stays bounded.
+- **RocksDB state store:** dedup state lives off the JVM heap, which is the production choice when state grows.
+- **Two queries (clean, quarantine), not one:** each has its own checkpoint and can fail or restart independently. The cost is reading the source twice, which is negligible here.
+- **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes will be idempotent in Stage 3.
+- **Known limitation:** the Avro schema ID in each message is ignored. Spark decodes with the schema file in `schemas/`. That's fine while schemas are stable; Stage 3 introduces schema evolution and this becomes a registry lookup.
+
+## Roadmap
+
+| Stage | Focus | Status |
+|---|---|---|
+| 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
+| 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
+| 3 | Iceberg lakehouse on MinIO: bronze/silver/gold, partitioning, time travel, schema evolution | Next |
+| 4 | dbt models + tests on Trino, Airflow orchestration and backfills | |
+| 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
+| 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
+
+## Project layout
+
+```
+config/simulation.yaml      every simulation knob
+config/pipeline.yaml        stream-processing settings (watermark, trigger, timezone…)
+docker/spark/               Spark 3.5 image with Kafka + Avro connectors baked in
+scenarios/                  demo.yaml (scripted attacks), quiet.yaml (no attacks)
+schemas/*.avsc              Avro data contracts
+scripts/create_topics.sh    topic creation (run by the topic-init container)
+src/nightswatch/simulator/  company, behaviour, attacks, chaos, sinks, engine, CLI, reference export
+src/nightswatch/stream/     normalize.py (transformations), job.py (the streaming job)
+src/nightswatch/tools/      peek (read topics back), verify_stage2 (raw vs clean proof)
+tests/                      pytest suite (Spark tests run in the container: make test-spark)
+.github/workflows/ci.yml    GitHub Actions: lint + full test suite incl. Spark on every push
+```

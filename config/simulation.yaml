@@ -1,0 +1,54 @@
+# Night's Watch — Meridian Logistics simulation settings.
+# Every number here is a knob you can turn and explain in an interview.
+
+company:
+  name: Meridian Logistics
+  seed: 42                # fixed: the company (people, devices, IPs) is the same in every run,
+                          # so reference data stays valid whatever simulation.seed a run uses
+  domain: meridian.local
+  timezone: Europe/London
+  departments:            # code: [display name, headcount, subnet third octet]
+    FIN: [Finance, 25, 10]
+    ENG: [Engineering, 60, 20]
+    SAL: [Sales, 45, 30]
+    HR:  [People & HR, 15, 40]
+    OPS: [Operations, 55, 50]
+  hybrid_share: 0.35      # share of staff who sometimes work remotely (VPN)
+  remote_day_prob: 0.4    # chance a hybrid worker is remote on a given day
+  night_owl_share: 0.05   # staff with regular late-evening activity
+
+simulation:
+  start: "2026-12-07T07:30:00"   # a Monday morning, local time
+  seed: 42
+
+# Average events per active employee per simulated minute (at full activity).
+rates:
+  network: 3.0
+  dns: 2.0
+  file: 0.35
+  auth: 0.06
+  scale: 1.0              # multiply all rates — turn up for load tests
+
+# Data-quality chaos, deliberately injected so Stage 2 has real problems to solve.
+chaos:
+  late_fraction: 0.02         # events delivered late (out of order)
+  late_max_minutes: 15
+  duplicate_fraction: 0.005   # same event delivered twice (same event_id)
+  malformed_fraction: 0.001   # events that break the schema contract -> DLQ
+
+attacks:
+  per_sim_day: 4              # average number of attacks per simulated day
+  first_attack_after_min: 45  # guarantee something happens early in a demo run
+  max_concurrent: 2
+  types: [brute_force, insider_exfil, lateral_movement, dns_beaconing]
+
+kafka:
+  bootstrap_servers: localhost:19092
+  schema_registry_url: http://localhost:18081
+  topics:
+    auth: nw.raw.auth
+    network: nw.raw.network
+    dns: nw.raw.dns
+    file: nw.raw.file
+    ground_truth: nw.ground_truth.attacks
+    dlq: nw.dlq
