@@ -139,6 +139,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Idempotent producer, `acks=all`:** retries can't create duplicates, so any duplicates downstream are genuine upstream duplicates, which is exactly what Stage 2 must handle.
 - **Keyed by device:** preserves per-device ordering across partitions.
 - **Deterministic seed:** the same seed produces the same company and the same day, which makes tests and demos reproducible.
+- **Ports bound to 127.0.0.1 only, and clients say `127.0.0.1`, not `localhost`:** nothing is reachable from other devices on the network. macOS resolves `localhost` to IPv6 `::1` first, and these ports are IPv4-only, so using `localhost` made clients fail on IPv6 before falling back. The producer retried its way through, but a consumer asking for offsets with a short timeout failed outright. The broker also *advertises* `127.0.0.1`, so reconnections don't hit the same detour.
 - **Ground truth on its own topic:** evaluation data is kept physically separate from detection inputs.
 
 **Stage 2**
@@ -150,7 +151,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Reference data as broadcast joins:** ~280 assets and 200 users is tiny, so every executor gets a copy and the stream never shuffles for enrichment. In a real company this would come from a CMDB or HR feed. Here it's exported from the simulator's company model (fixed company seed, so it matches every run).
 - **Watermark = 20 min:** the simulator delivers events up to 15 minutes late. The watermark is set above that, so nothing legitimate is dropped (verified: `numRowsDroppedByWatermark = 0`), while dedup state stays bounded.
 - **RocksDB state store:** dedup state lives off the JVM heap, which is the production choice when state grows.
-- **Two queries (clean, quarantine), not one:** each has its own checkpoint and can fail or restart independently. The cost is reading the source twice, which is negligible here.
+- **Two queries (clean, quarantine), not one:** each has its own checkpoint and can fail or restart independently. The cost is that both read and parse the full stream. The first live run showed it isn't negligible: the quarantine query spent ~2.6 s per 5-second batch to find almost nothing, competing with the clean query, which was running at 4.7–4.9 s per 5 s batch. So quarantine now runs every **60 s** (rejects aren't urgent, and bigger batches amortise Spark's fixed per-batch cost), and Spark gets 4 cores instead of 3.
 - **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes will be idempotent in Stage 3.
 - **Known limitation:** the Avro schema ID in each message is ignored. Spark decodes with the schema file in `schemas/`. That's fine while schemas are stable; Stage 3 introduces schema evolution and this becomes a registry lookup.
 

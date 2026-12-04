@@ -14,7 +14,8 @@ kafka:
     quarantine: nw.events.quarantine
 
 processing:
-  trigger: 5 seconds                    # micro-batch interval
+  trigger: 5 seconds                    # clean stream micro-batch interval
+  quarantine_trigger: 60 seconds        # rejects aren't urgent: bigger, rarer batches = far less overhead
   watermark: 20 minutes                 # how long (in event time) we wait for stragglers;
                                         # simulator delivers events up to 15 minutes late
   local_timezone: Europe/London         # for log sources that write local time with no offset

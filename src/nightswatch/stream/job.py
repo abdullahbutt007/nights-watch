@@ -41,7 +41,7 @@ def build_spark(cfg: dict) -> SparkSession:
     p = cfg["processing"]
     return (
         SparkSession.builder.appName("nightswatch-stage2")
-        .master(os.environ.get("SPARK_MASTER", "local[3]"))
+        .master(os.environ.get("SPARK_MASTER", "local[4]"))
         .config("spark.driver.memory", os.environ.get("SPARK_DRIVER_MEMORY", "2g"))
         .config("spark.jars.packages", SPARK_PACKAGES)
         .config("spark.jars.ivy", os.environ.get("SPARK_IVY_DIR", "/opt/ivy"))
@@ -149,7 +149,7 @@ def start(cfg: dict, spark: SparkSession):
         .option("kafka.bootstrap.servers", k["bootstrap_servers"])
         .option("topic", k["sinks"]["quarantine"])
         .option("checkpointLocation", str(ckpt / "quarantine"))
-        .trigger(processingTime=p["trigger"])
+        .trigger(processingTime=p.get("quarantine_trigger", p["trigger"]))
         .start()
     )
     return [q_clean, q_quarantine]
@@ -173,11 +173,14 @@ def report(queries, every_s: float = 15.0) -> None:
                 if not prog:
                     continue
                 line = (
-                    f"[{q.name:<10}] batch {prog['batchId']:>5} | in {prog['numInputRows']:>7,} rows "
-                    f"| {prog.get('processedRowsPerSecond', 0):>9,.0f} rows/s "
-                    f"| batch {prog['durationMs'].get('triggerExecution', 0):>6,} ms "
-                    f"| total {totals[q.name]:>10,}"
+                    f"[{q.name:<10}] batch {prog['batchId']:>5} | read {prog['numInputRows']:>7,} "
+                    f"| {prog.get('processedRowsPerSecond', 0):>7,.0f} rows/s "
+                    f"| took {prog['durationMs'].get('triggerExecution', 0):>6,} ms "
+                    f"| read total {totals[q.name]:>10,}"
                 )
+                written = prog.get("sink", {}).get("numOutputRows", -1)
+                if written is not None and written >= 0:
+                    line += f" | written {written:,}"
                 wm = prog.get("eventTime", {}).get("watermark")
                 if wm:
                     line += f" | watermark {wm[:19]}"

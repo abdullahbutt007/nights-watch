@@ -4,7 +4,9 @@
 # Later stages add MinIO, Iceberg REST catalog, Trino, Airflow, Grafana — each behind a profile,
 # so only what you're working on uses memory.
 #
-# Ports on your Mac (bound to 127.0.0.1 only — not reachable from other devices on your Wi-Fi):
+# Ports on your Mac (bound to 127.0.0.1 only — not reachable from other devices on your Wi-Fi).
+# Clients use 127.0.0.1, not 'localhost': macOS resolves localhost to IPv6 (::1) first, and these
+# ports are IPv4-only, so 'localhost' costs a failed connection attempt on every (re)connect.
 #   19092  Kafka API (use this from Python on the host)
 #   18081  Schema Registry
 #   18082  HTTP Proxy
@@ -23,9 +25,9 @@ services:
       - redpanda
       - start
       - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://127.0.0.1:19092
       - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
-      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
+      - --advertise-pandaproxy-addr internal://redpanda:8082,external://127.0.0.1:18082
       - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
       - --rpc-addr redpanda:33145
       - --advertise-rpc-addr redpanda:33145
@@ -103,7 +105,7 @@ services:
     command: ["python3", "-m", "nightswatch.stream.job"]
     environment:
       SPARK_DRIVER_MEMORY: 2g
-      SPARK_MASTER: local[3]
+      SPARK_MASTER: local[4]
     ports:
       - "127.0.0.1:4040:4040"
     volumes:
