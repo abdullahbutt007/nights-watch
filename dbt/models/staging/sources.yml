@@ -1,0 +1,31 @@
+version: 2
+sources:
+  - name: silver
+    database: lake
+    schema: silver
+    description: "Clean, enriched, deduplicated events written by the Spark stream (Stage 2 \u2192 3)."
+    loaded_at_field: processed_at
+    freshness:
+      warn_after:
+        count: 24
+        period: hour
+    tables:
+      - name: events
+        description: One row per distinct security event, from four log sources, in one wide schema.
+        columns:
+          - name: event_id
+            tests: [not_null, unique]
+          - name: event_time
+            tests: [not_null]
+          - name: event_type
+            tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: [auth, network, dns, file]
+  - name: bronze
+    database: lake
+    schema: bronze
+    description: Every raw Kafka message exactly as received (bytes + coordinates + schema id).
+    tables:
+      - name: raw_events

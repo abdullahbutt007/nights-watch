@@ -1,0 +1,6 @@
+# Night's Watch — Stage 4 analytics settings (Trino, dbt, Airflow).
+trino:
+  host: 127.0.0.1          # from your Mac; containers use trino:8080
+  port: 8090
+  user: nightswatch
+  catalog: lake

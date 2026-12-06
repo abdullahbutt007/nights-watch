@@ -12,7 +12,7 @@ import csv
 import sys
 from pathlib import Path
 
-from ..config import DATA_DIR, load_config
+from ..config import DATA_DIR, PROJECT_ROOT, load_config
 from .company import Company, build_company
 
 REFERENCE_DIR = DATA_DIR / "reference"
@@ -63,5 +63,11 @@ def export(out_dir: Path = REFERENCE_DIR, cfg: dict | None = None) -> dict[str, 
     return paths
 
 
+DBT_SEEDS = PROJECT_ROOT / "dbt" / "seeds"
+
 if __name__ == "__main__":
-    export(Path(sys.argv[1]) if len(sys.argv) > 1 else REFERENCE_DIR)
+    if len(sys.argv) > 1:
+        export(Path(sys.argv[1]))
+    else:
+        export(REFERENCE_DIR)  # for Spark enrichment (Stage 2)
+        export(DBT_SEEDS)  # the same data as dbt seeds (Stage 4), committed so dbt and CI can use it

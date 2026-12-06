@@ -2,6 +2,7 @@
 # Always on:   Redpanda (Kafka-compatible broker + Schema Registry), Redpanda Console.
 # Profiles:    stream -> Spark Structured Streaming job (Stage 2) + lakehouse storage and
 #                        Iceberg catalog (Stage 3)                      e.g. `make stream`
+#              batch  -> lakehouse + Trino (Stage 4), no Spark stream   e.g. `make batch`
 # Later stages add MinIO, Iceberg REST catalog, Trino, Airflow, Grafana — each behind a profile,
 # so only what you're working on uses memory.
 #
@@ -17,6 +18,7 @@
 #   8333   SeaweedFS S3 API  (the lakehouse's object storage)
 #   9333   SeaweedFS UI      ->  http://localhost:9333
 #   8181   Iceberg REST catalog
+#   8090   Trino             ->  http://localhost:8090  (UI; Airflow will want 8080)
 #          (kept off 8080 on purpose: Airflow's web UI will want 8080 in Stage 4)
 
 name: nights-watch
@@ -102,7 +104,7 @@ services:
   # S3-compatible object storage. (MinIO's community edition is no longer distributed as images
   # and is unmaintained, so SeaweedFS takes its place.)
   seaweedfs:
-    profiles: ["stream"]
+    profiles: ["stream", "batch"]
     image: chrislusf/seaweedfs:${SEAWEEDFS_TAG:-4.39}
     container_name: nw-seaweedfs
     command: server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -master.volumeSizeLimitMB=256
@@ -125,7 +127,7 @@ services:
 
   # One-shot: create the `warehouse` bucket (idempotent).
   lake-init:
-    profiles: ["stream"]
+    profiles: ["stream", "batch"]
     image: amazon/aws-cli:latest
     container_name: nw-lake-init
     depends_on:
@@ -147,7 +149,7 @@ services:
   # Iceberg REST catalog (official Apache image). Table metadata pointers live in a SQLite file on
   # a volume; table data + metadata files live in SeaweedFS.
   iceberg-rest:
-    profiles: ["stream"]
+    profiles: ["stream", "batch"]
     image: apache/iceberg-rest-fixture:1.10.1
     container_name: nw-iceberg-rest
     user: root
@@ -157,7 +159,17 @@ services:
     environment:
       <<: *s3-creds
       CATALOG_CATALOG__IMPL: org.apache.iceberg.jdbc.JdbcCatalog
-      CATALOG_URI: jdbc:sqlite:file:/catalog/iceberg_catalog.db
+      # busy_timeout: a second writer WAITS (up to 30 s) for SQLite's single write lock instead of
+      # failing with SQLITE_BUSY. journal_mode=DELETE explicitly, NOT WAL: in WAL mode a pooled
+      # connection holding an old read snapshot can't upgrade to a write once another connection
+      # has written (SQLITE_BUSY_SNAPSHOT), and no timeout helps. WAL sticks to the file once set,
+      # hence stating DELETE rather than leaving it out.
+      CATALOG_URI: jdbc:sqlite:/catalog/iceberg_catalog.db?journal_mode=DELETE&busy_timeout=30000
+      # One pooled connection, not the default two. SQLite allows one writer per file, and two
+      # connections in the same JVM can deadlock each other: a table drop (DELETE) on one waited
+      # forever on a lock held by the other. With a single connection every catalog call is
+      # serialised, which is fine at this scale (Postgres is the production answer).
+      CATALOG_CLIENTS: "1"
       CATALOG_JDBC_USER: nightswatch
       CATALOG_JDBC_PASSWORD: nightswatch
       CATALOG_WAREHOUSE: s3://warehouse/
@@ -207,7 +219,7 @@ services:
   # Same image, for short-lived lakehouse tools (smoke test, explore, verify, compaction, SQL).
   # Separate from spark-stream so a tool run never competes with the live job's memory or UI port.
   spark-tools:
-    profiles: ["stream"]
+    profiles: ["stream", "batch"]
     image: nightswatch/spark:3.5.8
     depends_on:
       iceberg-rest:
@@ -224,6 +236,25 @@ services:
       resources:
         limits:
           memory: 2560M
+
+  # ---------------------------------------------------------------- Stage 4: analytics
+  # Distributed SQL engine over the same Iceberg tables (used by dbt and Airflow).
+  # The image's own HEALTHCHECK reports when the coordinator is ready.
+  trino:
+    profiles: ["batch"]
+    image: trinodb/trino:${TRINO_TAG:-483}
+    container_name: nw-trino
+    depends_on:
+      iceberg-rest:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8090:8080"
+    volumes:
+      - ./docker/trino/catalog:/etc/trino/catalog:ro
+    deploy:
+      resources:
+        limits:
+          memory: 2G   # the image sizes its JVM heap at 80% of this
 
 volumes:
   redpanda-data:

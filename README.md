@@ -63,6 +63,8 @@ Other commands (`make help` lists them all):
 | `make test` / `make lint` | Test suite / Ruff |
 | `make test-spark` | Full suite including Spark tests, inside the Spark container |
 | `make stream-stop` / `make stream-reset` | Stop the job (resumable) / reprocess everything from scratch |
+| `make batch` / `make trino-smoke` / `make trino-sql Q=...` | Start lakehouse + Trino / prove it / query it |
+| `make gold` / `make gold DAY=…` / `make dbt-docs` | Build + test the gold layer / one day / docs and lineage |
 | `make schemas` | Register every contract version (compatibility-checked); prove a breaking change is refused |
 | `make demo-day2` | Day 2: new attacks + the firewall upgrade at noon (network contract v1 → v2) |
 | `make lake-up` / `make lake-smoke` | Start the lakehouse / prove it works |
@@ -211,6 +213,50 @@ Why decoding by id matters: Avro bytes aren't self-describing, so reading v1 byt
 
 Why add the field at all? After the upgrade, normal traffic is almost entirely `https`, `snmp` and `ssh`, while **241 `smb`, 140 `msrpc` and 132 `rdp`** flows stand out: almost all of them are day 2's lateral-movement scan. A quiet attack becomes visible in a single column, which is exactly the kind of signal Stage 5 will use.
 
+## Stage 4: analytics on the lakehouse
+
+### Trino
+
+```bash
+make batch          # lakehouse + Trino, no Spark stream (lighter on memory)
+make trino-smoke    # prove Trino reads exactly what Spark wrote
+make trino-sql Q="SELECT app_protocol, count(*) FROM lake.silver.events GROUP BY 1"
+```
+
+Trino reads the **same Iceberg tables** Spark writes, through the same REST catalog and the same files in SeaweedFS, with nothing copied. The catalog is called `lake` in both engines, so SQL is identical in each. The smoke test checks that Trino sees the catalog, that a full scan agrees with the row counts Spark recorded in Iceberg metadata, that bronze's raw bytes and schema ids are intact, that time travel works (`FOR VERSION AS OF`), that the evolved `app_protocol` column is visible, and how long a full aggregate takes.
+
+**Verified:** 8/8. Trino reads the same 1,098,263 silver rows Spark wrote (full scan = Iceberg metadata), bronze's schema ids intact (439,518 v1 / 192,146 v2), time travel to the first commit (59,997 rows), and the evolved column (191,201 rows). **An aggregate over every event takes 0.55 s.**
+
+### dbt: the gold layer
+
+```bash
+make gold                     # seeds + all models + all tests
+make gold DAY=2026-12-08      # rebuild one day (what Airflow runs)
+make dbt-docs                 # docs + lineage graph at http://localhost:8580
+```
+
+| Model | Grain | What it answers |
+|---|---|---|
+| `device_hourly_activity` | device × hour | What did each device do, hour by hour? Volumes, internal/external destinations, ports, admin protocols (SMB/RDP/MSRPC), auth failures, file reads, DNS failures |
+| `device_baselines` | device × hour-of-day × weekday/weekend | What's *normal* for this device at this time? Mean, std-dev and max of every measure |
+| `peer_baselines` | department × hour-of-day × weekday/weekend | What's normal for the whole department? (fallback for devices with little history) |
+| `user_daily_activity` | person × day | Logins, failures, file reads, **reads from other departments' shares**, off-hours reads |
+| `external_destinations_daily` | outside IP × day | How many of our machines talked to it, bytes each way, its domain, whether it's new |
+| `auth_failures_hourly` | source IP × hour | Failures, usernames tried, systems targeted, and whether the source then got in |
+
+The asset inventory, staff directory and share ownership are dbt **seeds** (`lake.reference.*`), generated from the same company model the simulator uses.
+
+**Tests:** a grain (uniqueness) test on every model; `not_null`, `accepted_values` and `relationships` (every device and user must exist in the reference data); and three reconciliation tests: every silver event from a Meridian device is counted **exactly once** in the hourly model, per-type counts add up to totals, and baselines are statistically sane.
+
+**Verified:** the full build passes **42/42** (3 seeds, 6 models, 33 tests) in about 10 s. Re-running a single day on top of it (`make gold DAY=2026-12-08`) passes **31/31** in 11 s: the incremental merges replaced that day's rows, and the reconciliation tests confirm nothing was counted twice.
+
+**Design decisions:**
+- **Every model is safe to re-run.** The daily and hourly models are incremental `MERGE`s on their natural key, so rebuilding a day (Airflow retry, backfill) replaces rows and never duplicates them.
+- **One day at a time:** with `run_date` set, the staging model reads only that day's slice of silver, so a daily build doesn't scan history.
+- **Baselines on a dense grid:** every device × every hour, with silent hours counted as zero. Averaging only active hours would make "normal" look busier than it is, and blunt every anomaly score built on it.
+- **`baseline_until`:** baselines can be computed from days before an attack only. Training on data that contains the attacks would teach the model they're normal. Stage 5 uses this.
+- **Staging is ephemeral** (inlined CTEs), so the catalog holds only things people should query.
+
 ## Topics
 
 | Topic | Partitions | Key | Contents |
@@ -288,6 +334,9 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Small files are expected, and handled:** a commit every minute across several partitions creates many small files. `make lake-compact` merges them into large ones and expires old snapshots. In Stage 4, Airflow runs it on a schedule.
 - **Schema-first, not producer-first:** the registry is the gate, and a contract version is registered (and compatibility-checked) before any producer can use it. That also means a consumer started after `make schemas` already knows every version it will see. The registry is read once at startup, so a version registered while the job runs is quarantined until the next restart. That's a deliberate, safe failure mode rather than a silent misread.
 - **New fields go at the end, everywhere:** that's where Iceberg places a column added to an existing table, so a freshly created table and an evolved one have identical layouts, and silver's insert-only `MERGE` lines up by name either way.
+- **The catalog's SQLite backend is single-writer, and it took two attempts to configure:** the first `dbt build` (4 threads) failed with `SQLITE_BUSY`, because two namespaces were created at once and SQLite allows one writer at a time. The first fix, WAL mode plus a busy timeout, made it *worse*: the errors became `SQLITE_BUSY_SNAPSHOT`, which only exists in WAL mode. A pooled connection holding an old read snapshot can't upgrade to a write after another connection has written, and no timeout helps. It failed even with one dbt thread, because Trino makes several catalog calls per statement. The working configuration is the classic rollback journal (`journal_mode=DELETE`, stated explicitly because WAL sticks to the file) with a 30 s `busy_timeout`, so a second writer waits instead of failing, plus dbt on one thread for margin. Reading the catalog's own logs, rather than guessing, is what found it. A third problem surfaced on the first re-run: dbt reloading a seed hung forever. The catalog keeps a pool of two connections, and the table drop on one was waiting on a lock held by the other, so it was waiting on itself. Capping the pool at one connection (`CATALOG_CLIENTS=1`) serialises every catalog call and fixed it. Daily runs also skip the seeds now, since the reference data doesn't change day to day. In production the catalog would sit on Postgres, or be a managed catalog such as Polaris or Glue.
+- **Two engines, one copy of the data:** Spark writes and Trino reads the same Iceberg tables through the same catalog. That's the point of an open table format: no exports, no second warehouse, and both engines agree on every row (checked).
+- **Profiles instead of "run everything":** the streaming stack (Spark: 4 GB) and the batch stack (Trino, and later Airflow) share the lakehouse but don't need to run together, which keeps the project comfortable on a 16 GB laptop.
 - **Credentials:** the S3 key in `docker/seaweedfs/s3.json` and `docker-compose.yml` is a fixed, local-only development credential for a service bound to `127.0.0.1`. It isn't a secret and isn't used anywhere else.
 
 ## Roadmap
@@ -297,7 +346,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 | 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
 | 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | Done |
-| 4 | dbt models + tests on Trino (gold layer), Airflow orchestration and backfills | Next |
+| 4 | Trino; dbt models + tests (gold layer); Airflow orchestration and backfills | In progress (Trino + dbt verified; Airflow next) |
 | 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
 
@@ -306,8 +355,10 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 ```
 config/simulation.yaml      every simulation knob
 config/pipeline.yaml        stream-processing settings (watermark, trigger, timezone…)
+config/analytics.yaml       Trino connection (Stage 4)
 docker/spark/               Spark 3.5 image with Kafka, Avro and Iceberg jars baked in
 docker/seaweedfs/           S3 identity for local object storage
+docker/trino/catalog/       Trino's Iceberg catalog (same REST catalog + S3 as Spark)
 scenarios/                  demo.yaml (scripted attacks), quiet.yaml (no attacks)
 schemas/*.avsc              Avro data contracts
 scripts/create_topics.sh    topic creation (run by the topic-init container)
@@ -316,6 +367,8 @@ src/nightswatch/stream/     normalize.py (transformations), decode.py (decode by
 src/nightswatch/lake/       catalog.py, tables.py (definitions), writers.py (bronze/silver streaming),
                             smoke, verify, explore, maintain (compaction), sql, reset
 src/nightswatch/tools/      peek, verify_stage2 (raw vs clean proof), schemas (contract governance)
+src/nightswatch/analytics/  Trino client, SQL runner, Trino smoke test
+dbt/                        gold layer: seeds, staging, 6 gold models, tests, docs
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
 .github/workflows/ci.yml    GitHub Actions: lint + full test suite incl. Spark on every push
 ```

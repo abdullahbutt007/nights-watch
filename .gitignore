@@ -9,6 +9,12 @@ __pycache__/
 # Generated data (regenerate any time with `make sample`)
 data/
 
+# dbt
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+dbt/.user.yml
+
 # IDE / OS
 .idea/
 .vscode/

@@ -1,0 +1,101 @@
+version: 2
+models:
+  - name: device_hourly_activity
+    description: 'One row per Meridian device per active hour: volumes, destinations, ports, failures, file and
+      DNS activity. Incremental (MERGE on src_host + hour_start), rebuildable one day at a time.'
+    tests:
+      - unique_combination:
+          arguments:
+            columns: [src_host, hour_start]
+    columns:
+      - name: src_host
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('assets')
+                field: hostname
+      - name: hour_start
+        tests: [not_null]
+      - name: events
+        description: Total events from this device in the hour (sum of the four type counts).
+        tests: [not_null]
+      - name: external_bytes_out
+        description: Bytes sent to destinations outside Meridian (the exfiltration signal).
+      - name: admin_protocol_flows
+        description: SMB / RDP / MSRPC flows (network contract v2 only; lateral-movement signal).
+  - name: device_baselines
+    description: 'Normal behaviour per device, hour of day and weekday/weekend: mean, standard deviation and max
+      of each activity measure, over a dense grid where silent hours count as zero.'
+    tests:
+      - unique_combination:
+          arguments:
+            columns: [src_host, hour_of_day, is_weekend]
+    columns:
+      - name: src_host
+        tests: [not_null]
+      - name: hour_of_day
+        tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                quote: false
+      - name: observed_hours
+        description: How many hours of history this baseline is built from.
+  - name: peer_baselines
+    description: Normal behaviour per department (laptops), hour of day and weekday/weekend.
+    tests:
+      - unique_combination:
+          arguments:
+            columns: [dept, hour_of_day, is_weekend]
+    columns:
+      - name: dept
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [FIN, ENG, SAL, HR, OPS]
+  - name: user_daily_activity
+    description: 'Per person per day: logins, failures, file reads (bytes, shares, outside working hours) and reads
+      from shares belonging to other departments.'
+    tests:
+      - unique_combination:
+          arguments:
+            columns: [event_date, username]
+    columns:
+      - name: username
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('users')
+                field: username
+      - name: home_dept
+        tests:
+          - accepted_values:
+              arguments:
+                values: [FIN, ENG, SAL, HR, OPS]
+      - name: cross_department_reads
+        description: File reads from a share owned by a department other than the user's own.
+  - name: external_destinations_daily
+    description: 'Every outside IP contacted per day: flows, how many internal machines, bytes each way, off-hours
+      flows, the domain our resolver mapped it to, and whether it''s new.'
+    tests:
+      - unique_combination:
+          arguments:
+            columns: [event_date, dst_ip]
+    columns:
+      - name: dst_ip
+        tests: [not_null]
+      - name: internal_hosts
+        description: Distinct Meridian machines that contacted it that day (1 = very targeted).
+  - name: auth_failures_hourly
+    description: Failed logins per source IP per hour, usernames tried, systems targeted, and whether the same source
+      later logged in successfully.
+    tests:
+      - unique_combination:
+          arguments:
+            columns: [src_ip, hour_start]
+    columns:
+      - name: failures
+        tests: [not_null]

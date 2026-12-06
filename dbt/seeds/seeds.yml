@@ -1,0 +1,18 @@
+version: 2
+
+seeds:
+  - name: assets
+    description: Meridian's asset inventory (CMDB) — one row per IP; hybrid laptops have office + VPN rows.
+    columns:
+      - name: ip
+        tests: [unique, not_null]
+  - name: users
+    description: Staff directory — username, name, department, assigned laptop.
+    columns:
+      - name: username
+        tests: [unique, not_null]
+  - name: share_departments
+    description: Which department owns each file share (public = everyone).
+    columns:
+      - name: share
+        tests: [unique, not_null]

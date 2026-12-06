@@ -1,0 +1,18 @@
+# dbt connects to Trino. From your Mac: 127.0.0.1:8090 (defaults). Inside Docker (Airflow):
+# NW_TRINO_HOST=trino NW_TRINO_PORT=8080.
+nightswatch:
+  target: local
+  outputs:
+    local:
+      type: trino
+      method: none
+      user: nightswatch
+      host: "{{ env_var('NW_TRINO_HOST', '127.0.0.1') }}"
+      port: "{{ env_var('NW_TRINO_PORT', '8090') | int }}"
+      database: lake
+      schema: gold
+      # One thread: the local Iceberg catalog stores its metadata in SQLite, which takes one writer
+      # at a time. Parallel commits (4 threads) failed with SQLITE_BUSY, catalog 500s and tables
+      # briefly invisible to readers. Each model takes seconds, so serial costs almost nothing.
+      threads: 1
+      http_scheme: http

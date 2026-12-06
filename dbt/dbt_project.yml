@@ -1,0 +1,39 @@
+name: nightswatch
+version: "1.0.0"
+config-version: 2
+profile: nightswatch
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages", "logs"]
+
+flags:
+  require_certificate_validation: true   # opt in to dbt's future default (silences a legacy warning)
+
+vars:
+  # Build one day only (Airflow passes the day it's processing). Unset = incremental from the last load.
+  run_date: null
+  # Baselines are computed from days up to and including this date (unset = all data). Keeping
+  # attack days out of the training window matters once Stage 5 scores against these baselines.
+  baseline_until: null
+
+models:
+  nightswatch:
+    staging:
+      +materialized: ephemeral     # inlined as CTEs: no extra objects in the catalog
+    gold:
+      +schema: gold
+      +materialized: table
+
+seeds:
+  nightswatch:
+    +schema: reference
+    assets:   # explicit varchar everywhere: IPs and host names must never be inferred as anything else
+      +column_types: {ip: varchar, network: varchar, hostname: varchar, asset_type: varchar, owner: varchar, dept: varchar}
+    users:
+      +column_types: {username: varchar, full_name: varchar, dept: varchar, hostname: varchar}
+    share_departments:
+      +column_types: {share: varchar, dept: varchar}

@@ -1,11 +1,14 @@
 # Night's Watch — common commands. Run `make help` to see them all.
 PY ?= .venv/bin/python
 TOOLS = docker compose --profile stream run --rm spark-tools
+DBT = cd dbt && ../.venv/bin/dbt
+DBT_VARS = $(if $(DAY),--vars '{run_date: "$(DAY)"}' --exclude resource_type:seed,) $(if $(FULL),--full-refresh,)
 
 .DEFAULT_GOAL := help
 .PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
-	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2
+	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2 \
+	batch trino-smoke trino-sql gold gold-test dbt-docs
 
 help: ## Show this help
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
@@ -13,7 +16,7 @@ help: ## Show this help
 setup: ## Create .venv and install the project + dev tools
 	python3 -m venv .venv
 	$(PY) -m pip install --upgrade pip
-	$(PY) -m pip install -e ".[dev]"
+	$(PY) -m pip install -e ".[dev,analytics]"
 
 up: ## Start Redpanda + Console, create topics, register data contracts
 	docker compose up -d
@@ -26,10 +29,10 @@ schemas: ## Register every contract version (compatibility-checked) and prove br
 	$(PY) -m nightswatch.tools.schemas
 
 down: ## Stop everything (data is kept)
-	docker compose --profile stream down
+	docker compose --profile stream --profile batch down
 
 reset: ## Stop everything AND delete all stored data: events, checkpoints, lakehouse tables
-	docker compose --profile stream down -v
+	docker compose --profile stream --profile batch down -v
 	rm -f data/ground_truth/attacks.jsonl
 
 status: ## Show containers and topic sizes
@@ -115,3 +118,23 @@ lake-compact: ## Compact small files, rewrite manifests, expire old snapshots
 
 lake-sql: ## Run SQL on the lakehouse: make lake-sql Q="SELECT count(*) FROM lake.silver.events"
 	$(TOOLS) python3 -m nightswatch.lake.sql "$(Q)"
+
+# ---------------------------------------------------------------- Stage 4: analytics
+batch: ## Start the batch stack: lakehouse + Trino (no Spark stream; lighter on memory)
+	docker compose --profile batch up -d seaweedfs lake-init iceberg-rest trino
+	@echo "Trino UI: http://localhost:8090 (takes ~20 s to start)"
+
+trino-smoke: ## Prove Trino reads exactly what Spark wrote: counts, metadata, time travel, evolution
+	$(PY) -m nightswatch.analytics.trino_smoke
+
+trino-sql: ## Run SQL through Trino: make trino-sql Q="SELECT count(*) FROM lake.silver.events"
+	$(PY) -m nightswatch.analytics.sql "$(Q)"
+
+gold: ## Build + test the gold layer. One day: make gold DAY=2026-12-08. From scratch: make gold FULL=1
+	$(DBT) build --profiles-dir . $(DBT_VARS)
+
+gold-test: ## Run the dbt tests only
+	$(DBT) test --profiles-dir .
+
+dbt-docs: ## Generate dbt docs + lineage graph and serve them on http://localhost:8580
+	$(DBT) docs generate --profiles-dir . && ../.venv/bin/dbt docs serve --profiles-dir . --host 127.0.0.1 --port 8580
