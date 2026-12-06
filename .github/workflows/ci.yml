@@ -15,8 +15,8 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install "ruff>=0.6"
-      - run: ruff check src tests
-      - run: ruff format --check src tests
+      - run: ruff check src tests airflow
+      - run: ruff format --check src tests airflow
 
   test:
     name: Tests (simulator + Spark streaming)
@@ -42,3 +42,20 @@ jobs:
       - name: dbt project parses (models, sources, tests, docs)
         working-directory: dbt
         run: dbt parse --profiles-dir . --no-partial-parse
+
+  dags:
+    name: Airflow DAGs import and keep their shape
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Airflow (pinned by its own constraints, same as the Docker image)
+        run: >
+          pip install "apache-airflow==3.3.2" apache-airflow-providers-trino pytest
+          --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.12.txt
+      - name: DAG tests
+        env:
+          AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+        run: pytest -q tests/test_dags.py tests/test_dag_helpers.py

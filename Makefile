@@ -8,10 +8,11 @@ DBT_VARS = $(if $(DAY),--vars '{run_date: "$(DAY)"}' --exclude resource_type:see
 .PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
 	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2 \
-	batch trino-smoke trino-sql gold gold-test dbt-docs
+	batch trino-smoke trino-sql gold gold-test dbt-docs \
+	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain
 
 help: ## Show this help
-	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-13s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 setup: ## Create .venv and install the project + dev tools
 	python3 -m venv .venv
@@ -138,3 +139,29 @@ gold-test: ## Run the dbt tests only
 
 dbt-docs: ## Generate dbt docs + lineage graph and serve them on http://localhost:8580
 	$(DBT) docs generate --profiles-dir . && ../.venv/bin/dbt docs serve --profiles-dir . --host 127.0.0.1 --port 8580
+
+AIRFLOW = docker compose --profile batch exec airflow airflow
+
+airflow: ## Start Airflow (+ the batch stack) on http://localhost:8080. First run builds the image
+	docker compose --profile batch up -d --build --wait airflow
+	@echo "Airflow UI: http://localhost:8080 (no login locally)"
+
+airflow-logs: ## Follow Airflow's log (Ctrl+C stops following; Airflow keeps running)
+	docker compose logs -f airflow
+
+airflow-check: ## Parse every DAG inside Airflow and list any import errors
+	$(AIRFLOW) dags list-import-errors
+
+airflow-gold: ## Build gold for one day via Airflow: make airflow-gold DAY=2026-12-08
+	@test -n "$(DAY)" || (echo "Usage: make airflow-gold DAY=YYYY-MM-DD"; exit 1)
+	$(AIRFLOW) dags unpause nightswatch_gold_daily
+	$(AIRFLOW) dags trigger nightswatch_gold_daily --conf '{"run_date": "$(DAY)"}'
+
+airflow-backfill: ## Backfill a range via Airflow: make airflow-backfill FROM=2026-12-07 TO=2026-12-08
+	@test -n "$(FROM)" -a -n "$(TO)" || (echo "Usage: make airflow-backfill FROM=YYYY-MM-DD TO=YYYY-MM-DD"; exit 1)
+	$(AIRFLOW) dags unpause nightswatch_backfill
+	$(AIRFLOW) dags trigger nightswatch_backfill --conf '{"start": "$(FROM)", "end": "$(TO)"}'
+
+airflow-maintain: ## Run lake maintenance now (compact, expire snapshots, remove orphans, analyze)
+	$(AIRFLOW) dags unpause nightswatch_lake_maintenance
+	$(AIRFLOW) dags trigger nightswatch_lake_maintenance

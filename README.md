@@ -65,6 +65,7 @@ Other commands (`make help` lists them all):
 | `make stream-stop` / `make stream-reset` | Stop the job (resumable) / reprocess everything from scratch |
 | `make batch` / `make trino-smoke` / `make trino-sql Q=...` | Start lakehouse + Trino / prove it / query it |
 | `make gold` / `make gold DAY=…` / `make dbt-docs` | Build + test the gold layer / one day / docs and lineage |
+| `make airflow` / `make airflow-gold DAY=…` / `make airflow-backfill FROM=… TO=…` / `make airflow-maintain` | Start Airflow (http://localhost:8080) / build a day / backfill a range / maintain the lake |
 | `make schemas` | Register every contract version (compatibility-checked); prove a breaking change is refused |
 | `make demo-day2` | Day 2: new attacks + the firewall upgrade at noon (network contract v1 → v2) |
 | `make lake-up` / `make lake-smoke` | Start the lakehouse / prove it works |
@@ -257,6 +258,37 @@ The asset inventory, staff directory and share ownership are dbt **seeds** (`lak
 - **`baseline_until`:** baselines can be computed from days before an attack only. Training on data that contains the attacks would teach the model they're normal. Stage 5 uses this.
 - **Staging is ephemeral** (inlined CTEs), so the catalog holds only things people should query.
 
+### Airflow: orchestration
+
+```bash
+make airflow                                        # Airflow + batch stack, UI on http://localhost:8080
+make airflow-gold DAY=2026-12-08                    # build one day through Airflow
+make airflow-backfill FROM=2026-12-07 TO=2026-12-08  # rebuild a range, oldest first
+make airflow-maintain                               # compact, expire, clean up, analyze
+```
+
+Airflow 3.3 (`standalone`) runs in its own container on the batch profile, with three DAGs in `airflow/dags`:
+
+| DAG | Schedule | What it does |
+|---|---|---|
+| `nightswatch_gold_daily` | daily | Picks the day (a `run_date` param, or the scheduled day), asks Trino whether silver has data for it, **skips** the run if not, otherwise runs `dbt build` for that day only |
+| `nightswatch_backfill` | on demand | Expands a date range, keeps only days that have silver data, then runs one **mapped task per day**, strictly one at a time and oldest first |
+| `nightswatch_lake_maintenance` | 03:00 UTC | `optimize` (compaction), `expire_snapshots` (7 days kept), `remove_orphan_files` and `ANALYZE`, each fanned out over every table, all in Trino |
+
+**Verified** on Airflow 3.3.2:
+- **Gold daily:** `run_date=2026-12-08`, all three tasks green in 11 s, with dbt passing 31/31 inside Airflow's container.
+- **Backfill:** 6–8 Dec. The plan dropped the empty 6th, then the 7th and 8th ran in order: 21 s, 0 failed tasks.
+- **Maintenance:** 34 mapped SQL tasks (compact, expire and clean up 9 tables, then analyze 7) all green in 34 s.
+
+**Design decisions:**
+- **dbt in its own virtualenv inside the Airflow image.** dbt and Airflow pin overlapping libraries differently, so dbt is isolated and Airflow is installed against its official constraints file. The same pins are used in CI.
+- **Dates come from params, not just the schedule.** The simulated days are ahead of the wall clock, so Airflow's built-in backfill (which walks the schedule) can't reach them. A param-driven range also lets you rebuild any slice after fixing a model.
+- **An empty day is skipped, not failed.** A scheduled run before data lands shouldn't page anyone, and dbt never runs against nothing.
+- **Backfill days run in sequence** (`max_active_tis_per_dagrun=1`): `external_destinations_daily` marks a destination as new by looking at earlier days, so day order matters. It also respects the single-writer catalog.
+- **Maintenance moved from Spark to Trino.** The batch stack doesn't need Spark at all. Stage 3's `make lake-compact` is still there for when the stream is running.
+- **The DAG logic is plain Python** (`nw_common.py`: date parsing, SQL, the dbt command), unit-tested without Airflow. A separate CI job installs Airflow 3.3.2 and checks that every DAG imports and keeps its shape. Before shipping, each DAG was also run end to end with `dag.test()` against a stubbed Trino.
+- **Strict date parsing before anything reaches SQL or a shell:** a param like `2026-12-08'; DROP TABLE …` is rejected, and there's a test for it.
+
 ## Topics
 
 | Topic | Partitions | Key | Contents |
@@ -346,7 +378,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 | 1 | Simulator, Redpanda, Avro contracts, DLQ, ground truth | Done |
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
 | 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | Done |
-| 4 | Trino; dbt models + tests (gold layer); Airflow orchestration and backfills | In progress (Trino + dbt verified; Airflow next) |
+| 4 | Trino; dbt models + tests (gold layer); Airflow orchestration and backfills | Done |
 | 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
 
@@ -369,6 +401,8 @@ src/nightswatch/lake/       catalog.py, tables.py (definitions), writers.py (bro
 src/nightswatch/tools/      peek, verify_stage2 (raw vs clean proof), schemas (contract governance)
 src/nightswatch/analytics/  Trino client, SQL runner, Trino smoke test
 dbt/                        gold layer: seeds, staging, 6 gold models, tests, docs
+airflow/dags/               gold_daily, backfill, lake_maintenance DAGs + nw_common.py (tested helpers)
+docker/airflow/             Airflow 3.3 image: Trino provider + dbt-trino in its own venv
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
-.github/workflows/ci.yml    GitHub Actions: lint + full test suite incl. Spark on every push
+.github/workflows/ci.yml    GitHub Actions: lint, full test suite incl. Spark, dbt parse, Airflow DAG checks
 ```

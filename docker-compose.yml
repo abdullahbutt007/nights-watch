@@ -256,8 +256,59 @@ services:
         limits:
           memory: 2G   # the image sizes its JVM heap at 80% of this
 
+  # Orchestration: daily gold builds, backfills and nightly lake maintenance (airflow/dags).
+  # `standalone` runs the API server, scheduler, DAG processor and triggerer in one container
+  # against a SQLite metadata DB: right for one laptop. Production splits them and uses Postgres.
+  airflow:
+    profiles: ["batch"]
+    build:
+      context: docker/airflow
+    image: nightswatch/airflow:3.3.2
+    container_name: nw-airflow
+    command: standalone
+    depends_on:
+      trino:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      # New DAGs start paused, so nothing runs until you unpause or trigger it.
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      # One task at a time: every task ends in a write to the single-writer Iceberg catalog anyway.
+      AIRFLOW__CORE__PARALLELISM: "1"
+      # Local only (bound to 127.0.0.1): no login screen.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/db/airflow.db
+      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "30"
+      AIRFLOW_CONN_TRINO_LAKE: '{"conn_type": "trino", "host": "trino", "port": 8080, "login": "nightswatch", "extra": {"catalog": "lake"}}'
+      # dbt inside the container talks to Trino on the Docker network, and writes its build
+      # artefacts to /tmp rather than into the mounted repo.
+      NW_TRINO_HOST: trino
+      NW_TRINO_PORT: "8080"
+      NW_DBT_BIN: /home/airflow/dbt/bin/dbt
+      NW_DBT_PROJECT: /opt/nightswatch/dbt
+      DBT_TARGET_PATH: /tmp/dbt-target
+      DBT_LOG_PATH: /tmp/dbt-logs
+      DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./dbt:/opt/nightswatch/dbt
+      - airflow-db:/opt/airflow/db
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8080/api/v2/monitor/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
 volumes:
   redpanda-data:
   spark-checkpoints:
   seaweedfs-data:
   iceberg-catalog:
+  airflow-db:
