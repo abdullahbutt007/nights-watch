@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: alert_matches
+    description: Alerts paired with the real attacks they were about (entity match + overlapping time).
+  - name: attack_detection
+    description: One row per real attack — caught or missed, by which detectors, minutes to detect.
+    columns:
+      - name: attack_id
+        tests: [not_null, unique]
+  - name: detector_scorecard
+    description: Per detector — alerts, precision, attacks caught, false alarms per day.
+    columns:
+      - name: detector
+        tests: [not_null, unique]
+  - name: scorecard
+    description: The headline numbers — recall, precision, false alarms per day, time to detect.

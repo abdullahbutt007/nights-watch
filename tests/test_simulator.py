@@ -101,13 +101,57 @@ def test_each_attack_type_runs_and_is_labelled(cfg, kind):
     assert truth["targets"]
 
 
-def test_brute_force_produces_a_burst_of_vpn_failures(cfg):
+def _seconds(ts: str) -> float:
+    """Any of the sources' timestamp formats, as seconds (the year-less syslog one assumes 2026)."""
+    if ts.isdigit():
+        return int(ts) / 1000
+    try:
+        return datetime.fromisoformat(ts).replace(tzinfo=None).timestamp()
+    except ValueError:
+        return datetime.strptime(f"2026 {ts}", "%Y %b %d %H:%M:%S").timestamp()
+
+
+def _attack_events(cfg, kind, minutes=90, start="2026-12-08T02:55:00", at="2026-12-08T03:00:00"):
     cfg["attacks"]["per_sim_day"] = 0
-    cfg["attacks"]["scripted"] = [{"type": "brute_force", "at": "2026-12-08T03:00:00"}]
-    _, sink, _ = run(cfg, 40, start="2026-12-08T02:55:00")
-    attacker = sink.truth[0][2]["actor"]
-    fails = [v for t, _, v in sink.sent if t == "nw.raw.auth" and v["src_ip"] == attacker and v["outcome"] == "FAILURE"]
-    assert len(fails) >= 150
+    cfg["attacks"]["scripted"] = [{"type": kind, "at": at}]
+    _, sink, _ = run(cfg, minutes, start=start)
+    return sink, sink.truth[0][2]
+
+
+def test_password_spray_is_low_and_slow(cfg):
+    sink, truth = _attack_events(cfg, "brute_force")
+    fails = [
+        v for t, _, v in sink.sent if t == "nw.raw.auth" and v["src_ip"] == truth["actor"] and v["outcome"] == "FAILURE"
+    ]
+    per_minute = Counter(int(_seconds(v["ts"]) // 60) for v in fails)
+    assert len(fails) >= 20, "still a real attack"
+    assert max(per_minute.values()) <= 4, "never more than a few guesses a minute"
+    assert len({v["user"].lower() for v in fails}) >= 3, "sprayed across several accounts"
+
+
+def test_insider_moves_modest_volumes_and_touches_one_foreign_share(cfg):
+    sink, truth = _attack_events(cfg, "insider_exfil", minutes=120)
+    uploads = [v for t, _, v in sink.sent if t == "nw.raw.network" and v["dst_ip"] in truth["targets"]]
+    assert 2 <= len(uploads) <= 20
+    assert all(v["bytes_out"] <= 60_000_000 for v in uploads), "no single giant upload"
+    assert len([t for t in truth["targets"] if t.startswith("share:")]) == 1
+
+
+def test_lateral_movement_probes_a_short_hit_list(cfg):
+    _, truth = _attack_events(cfg, "lateral_movement", start="2026-12-08T10:00:00", at="2026-12-08T10:05:00")
+    assert 7 <= len(truth["targets"]) <= 11, "a short list, not a sweep of the network"
+
+
+def test_beacon_has_a_jittered_rhythm_of_minutes(cfg):
+    sink, truth = _attack_events(
+        cfg, "dns_beaconing", minutes=300, start="2026-12-08T09:00:00", at="2026-12-08T09:05:00"
+    )
+    domain = next(t for t in truth["targets"] if t.endswith(".net"))
+    stamps = sorted(_seconds(v["ts"]) for t, _, v in sink.sent if t == "nw.raw.dns" and v["query"].endswith(domain))
+    gaps = [b - a for a, b in pairwise(stamps)]
+    assert len(stamps) >= 20
+    assert min(gaps) >= 80 and max(gaps) <= 400, "every couple of minutes, never a flood"
+    assert len(set(gaps)) > len(gaps) // 2, "jittered, not a metronome"
 
 
 def test_random_attack_windows():

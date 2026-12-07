@@ -1,0 +1,15 @@
+version: 2
+sources:
+  - name: evaluation
+    database: lake
+    schema: evaluation
+    config:
+      tags: [evaluation]   # so tests on the answer key stay out of production builds too
+    description: >
+      The ANSWER KEY: what the simulator really did, loaded from the ground-truth topic by
+      `make score`. Only the evaluation models read it. Detectors never do (a test enforces that).
+    tables:
+      - name: ground_truth
+        columns:
+          - name: attack_id
+            tests: [not_null, unique]

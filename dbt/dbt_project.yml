@@ -16,9 +16,27 @@ flags:
 vars:
   # Build one day only (Airflow passes the day it's processing). Unset = incremental from the last load.
   run_date: null
-  # Baselines are computed from days up to and including this date (unset = all data). Keeping
-  # attack days out of the training window matters once Stage 5 scores against these baselines.
-  baseline_until: null
+  # The TRAINING WINDOW: baselines and "what's normal" sets are learned from days up to and including
+  # this date, and detections only run on the days after it. The clean history week ends on 6 Dec;
+  # the attack days are 7-8 Dec. Training on days that contain attacks would teach "attacks are normal".
+  baseline_until: "2026-12-06"
+
+  # Detection thresholds (Stage 5). Tuned on the clean week; see the README for the sensitivity sweep.
+  spray_min_failures: 5          # failed logins from one outside IP in a day...
+  spray_min_accounts: 3          # ...spread over at least this many accounts
+  exfil_min_bytes: 50000000      # bytes sent to one outside address in a day (50 MB)...
+  exfil_max_known_hosts: 3       # ...that at most this many of our machines contacted in training
+  share_min_reads: 3             # reads from another department's share the user never touched
+  lateral_min_new_destinations: 3  # machines reached on admin ports this device never used before
+  beacon_min_names: 10           # distinct subdomains of one domain from one device in a day...
+  beacon_min_unique_ratio: 0.8   # ...where almost every lookup is a never-repeated name
+  anomaly_z: 4                   # a metric this many (floored) standard deviations above normal...
+  anomaly_min_metrics: 2         # ...on at least this many metrics at once
+  anomaly_high_z: 8              # any metric this far out makes it high severity
+
+  # Scoring: an alert counts towards an attack if it names one of its entities and overlaps its
+  # time window, give or take this much.
+  match_tolerance_minutes: 15
 
 models:
   nightswatch:
@@ -27,6 +45,13 @@ models:
     gold:
       +schema: gold
       +materialized: table
+    detections:
+      +schema: detections
+      +materialized: ephemeral     # each detector is inlined into the alerts table
+    evaluation:
+      +schema: evaluation
+      +materialized: table
+      +tags: [evaluation]          # reads the answer key: never part of a production build
 
 seeds:
   nightswatch:

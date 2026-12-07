@@ -1,0 +1,39 @@
+version: 2
+
+models:
+  - name: alerts
+    description: >
+      Every alert raised by the six detectors (one row per detector x entity x day; per hour for
+      behaviour_anomaly). Detections run only on days after the training window (var baseline_until).
+    columns:
+      - name: alert_id
+        description: Stable hash of detector + entity + window; re-runs replace rather than duplicate.
+        tests: [not_null, unique]
+      - name: detector
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [password_spray, exfiltration, unusual_share_access, lateral_movement, dns_beaconing, behaviour_anomaly]
+      - name: severity
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [critical, high, medium, low]
+      - name: entity
+        tests: [not_null]
+      - name: first_seen
+        tests: [not_null]
+      - name: detected_at
+        description: When a streaming version of the rule would have fired (threshold crossed); the basis of time-to-detect.
+        tests: [not_null]
+      - name: summary
+        description: One plain-English line explaining the alert.
+        tests: [not_null]
+  - name: training_admin_pairs
+    description: Device -> machine pairs reached on admin ports (SMB/RPC/RDP/SSH) during the training window.
+  - name: training_external_destinations
+    description: Outside addresses contacted during the training window, and by how many of our machines.
+  - name: training_user_shares
+    description: File shares each person read during the training window.

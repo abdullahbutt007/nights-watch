@@ -93,11 +93,12 @@ def silver_days_sql(start: str, end: str) -> str:
 
 
 def dbt_build_command(day: str) -> str:
-    """dbt build for one day. Seeds are skipped: reference data doesn't change day to day."""
+    """dbt build for one day: gold, then the detectors. Seeds are skipped (reference data doesn't change
+    day to day), and so are the evaluation models: they read the answer key, which production never has."""
     run_vars = json.dumps({"run_date": parse_day(day).isoformat()})
     return (
         f"cd {shlex.quote(DBT_PROJECT)} && {shlex.quote(DBT_BIN)} build --profiles-dir . "
-        f"--vars {shlex.quote(run_vars)} --exclude resource_type:seed"
+        f"--vars {shlex.quote(run_vars)} --exclude resource_type:seed tag:evaluation"
     )
 
 

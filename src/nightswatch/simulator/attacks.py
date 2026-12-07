@@ -69,7 +69,11 @@ class Attack:
 
 
 class BruteForce(Attack):
-    """External IP hammers the VPN with password guesses against one user. Sometimes it gets in."""
+    """Low-and-slow password spray against the VPN from one outside IP.
+
+    A few guesses a minute, spread over several real usernames (plus the usual generic ones), so no
+    single account racks up a wall of failures. Sometimes the main target's password falls at the end.
+    """
 
     attack_type = "brute_force"
 
@@ -77,20 +81,19 @@ class BruteForce(Attack):
         super().__init__(*a, **kw)
         self.victim = victim
         self.succeeds = self.rng.random() < 0.4
-        self.targets.add(victim.username)
-        self.description = f"Password-guessing against VPN account '{victim.username}' from {self.actor}" + (
-            "; final attempt succeeded" if self.succeeds else "; no successful login"
+        others = [e.username for e in self.c.employees if e is not victim]
+        self.usernames = [victim.username] + self.rng.sample(others, 5) + ["admin", "backup"]
+        self.targets.update(self.usernames)
+        self.description = (
+            f"Password spray against the VPN from {self.actor}: {len(self.usernames)} accounts, "
+            f"focused on '{victim.username}'" + ("; succeeded at the end" if self.succeeds else "; no successful login")
         )
 
     def _step(self, minute):
         out = []
         last_minute = minute + timedelta(minutes=1) >= self.end
-        for _ in range(self.rng.randint(15, 45)):
-            user = (
-                self.victim.username
-                if self.rng.random() > 0.2
-                else self.rng.choice(["admin", "administrator", "vpnuser", "test", "backup"])
-            )
+        for _ in range(self.rng.choice([1, 2, 2, 3, 4])):
+            user = self.victim.username if self.rng.random() < 0.4 else self.rng.choice(self.usernames)
             t = self.at(minute)
             out.append(
                 self.f.auth(
@@ -102,7 +105,7 @@ class BruteForce(Attack):
                     dest_host="vpn-gw01",
                     method="vpn",
                     success=False,
-                    reason=self.rng.choice(["bad_password", "bad_password", "unknown_user"]),
+                    reason="bad_password" if user != "admin" else "unknown_user",
                     key=self.actor,
                 )
             )
@@ -137,7 +140,8 @@ class BruteForce(Attack):
 
 
 class InsiderExfil(Attack):
-    """An employee bulk-reads files (including shares they never touch) at night and uploads to an external site."""
+    """An employee quietly reads files out of hours, including ONE share outside their department,
+    and drip-feeds them to an outside file-transfer site in modest uploads."""
 
     attack_type = "insider_exfil"
 
@@ -146,13 +150,15 @@ class InsiderExfil(Attack):
         self.e = insider
         self.src_ip = insider.vpn_ip or insider.ip
         self.exfil_ip = deterministic_public_ip(EXFIL_DOMAIN)
-        self.extra_shares = [s for s in ("finance", "hr", "sales", "engineering") if s not in insider.shares]
-        self.targets.update({EXFIL_DOMAIN, insider.hostname})
+        foreign = [s for s in ("finance", "hr", "sales", "engineering") if s not in insider.shares]
+        self.foreign_share = self.rng.choice(foreign)
+        self.targets.update({EXFIL_DOMAIN, self.exfil_ip, insider.hostname, f"share:{self.foreign_share}"})
         self.description = (
-            f"'{insider.username}' ({insider.hostname}) bulk-read file shares out of hours and "
-            f"uploaded to {EXFIL_DOMAIN}"
+            f"'{insider.username}' ({insider.hostname}) read files out of hours, including the "
+            f"{self.foreign_share} share, and uploaded them to {EXFIL_DOMAIN}"
         )
         self._started = False
+        self._next_upload = self.start + timedelta(minutes=self.rng.randint(4, 8))
 
     def _step(self, minute):
         out = []
@@ -180,9 +186,8 @@ class InsiderExfil(Attack):
                     key=self.e.hostname,
                 )
             )
-        for _ in range(self.rng.randint(15, 50)):
-            share = self.rng.choice(list(self.e.shares[:1]) + self.extra_shares)
-            self.targets.add(f"share:{share}")
+        for _ in range(self.rng.choice([0, 1, 1, 2, 3])):
+            share = self.foreign_share if self.rng.random() < 0.35 else self.e.shares[0]
             folder = self.rng.choice(self.c.share_folders[share])
             out.append(
                 self.f.file(
@@ -193,19 +198,20 @@ class InsiderExfil(Attack):
                     path=f"\\\\fs01\\{share}\\{folder}\\{self.rng.choice(['export', 'final', 'master'])}"
                     f"_{self.rng.randint(1, 400):03d}.{self.rng.choice(['xlsx', 'pdf', 'csv'])}",
                     action="READ",
-                    nbytes=self.rng.randint(1_000_000, 30_000_000),
+                    nbytes=self.rng.randint(400_000, 8_000_000),
                 )
             )
-        for _ in range(self.rng.randint(1, 3)):
+        if minute >= self._next_upload:
+            self._next_upload = minute + timedelta(minutes=self.rng.randint(5, 10))
             out.append(
                 self.f.flow(
                     self.at(minute),
                     src_ip=self.src_ip,
                     dst_ip=self.exfil_ip,
                     dst_port=443,
-                    bytes_out=self.rng.randint(50_000_000, 400_000_000),
-                    bytes_in=self.rng.randint(50_000, 500_000),
-                    duration_ms=self.rng.randint(15_000, 58_000),
+                    bytes_out=self.rng.randint(12_000_000, 60_000_000),
+                    bytes_in=self.rng.randint(20_000, 200_000),
+                    duration_ms=self.rng.randint(8_000, 40_000),
                     src_hostname=self.e.hostname,
                     key=self.e.hostname,
                 )
@@ -214,39 +220,36 @@ class InsiderExfil(Attack):
 
 
 class LateralMovement(Attack):
-    """A compromised laptop scans the internal network and tries stolen credentials on other machines."""
+    """A compromised laptop probes a short list of machines on admin ports (SMB/RDP/RPC/SSH) and
+    tries harvested credentials, a couple of attempts a minute rather than a sweep of the network."""
 
     attack_type = "lateral_movement"
 
     def __init__(self, *a, patient_zero: Employee, **kw):
         super().__init__(*a, **kw)
         self.p0 = patient_zero
-        self.pool = [e for e in self.c.employees if e is not patient_zero]
+        peers = [e for e in self.c.employees if e is not patient_zero]
+        servers = list(self.c.servers.values())
+        self.hitlist = [(e.ip, e.hostname) for e in self.rng.sample(peers, self.rng.randint(5, 9))]
+        self.hitlist += [(s.ip, s.name) for s in self.rng.sample(servers, 2)]
         self.creds = [patient_zero.username, "svc_backup", "svc_deploy"]
+        self.targets.update(name for _, name in self.hitlist)
         self.description = (
-            f"{patient_zero.hostname} scanned internal hosts on SMB/RDP/SSH and attempted NTLM "
-            f"logins with harvested credentials"
+            f"{patient_zero.hostname} probed {len(self.hitlist)} machines on SMB/RDP/RPC/SSH and "
+            f"attempted NTLM logins with harvested credentials"
         )
 
     def _step(self, minute):
         out = []
-        servers = list(self.c.servers.values())
-        for _ in range(self.rng.randint(10, 30)):
-            if self.rng.random() < 0.3:
-                s = self.rng.choice(servers)
-                dst_ip, dst_name = s.ip, s.name
-            else:
-                victim = self.rng.choice(self.pool)
-                dst_ip, dst_name = victim.ip, victim.hostname
-            self.targets.add(dst_name)
-            port = self.rng.choice([445, 445, 135, 3389, 22])
-            refused = self.rng.random() < 0.75
+        for _ in range(self.rng.choice([0, 1, 1, 2, 3])):
+            dst_ip, dst_name = self.rng.choice(self.hitlist)
+            refused = self.rng.random() < 0.6
             out.append(
                 self.f.flow(
                     self.at(minute),
                     src_ip=self.p0.ip,
                     dst_ip=dst_ip,
-                    dst_port=port,
+                    dst_port=self.rng.choice([445, 445, 135, 3389, 22]),
                     bytes_out=self.rng.randint(60, 400),
                     bytes_in=0 if refused else self.rng.randint(200, 4000),
                     duration_ms=self.rng.randint(1, 30),
@@ -254,26 +257,29 @@ class LateralMovement(Attack):
                     key=self.p0.hostname,
                 )
             )
-        for _ in range(self.rng.randint(3, 8)):
-            dest = self.rng.choice(sorted(self.targets)) if self.targets else "fs01"
-            out.append(
-                self.f.auth(
-                    self.at(minute),
-                    log_source="dc01",
-                    user=self.rng.choice(self.creds),
-                    src_ip=self.p0.ip,
-                    src_host=self.p0.hostname,
-                    dest_host=dest,
-                    method="ntlm",
-                    success=self.rng.random() < 0.25,
-                    reason="bad_password",
+            if not refused and self.rng.random() < 0.5:
+                out.append(
+                    self.f.auth(
+                        self.at(minute),
+                        log_source="dc01",
+                        user=self.rng.choice(self.creds),
+                        src_ip=self.p0.ip,
+                        src_host=self.p0.hostname,
+                        dest_host=dst_name,
+                        method="ntlm",
+                        success=self.rng.random() < 0.3,
+                        reason="bad_password",
+                    )
                 )
-            )
         return out
 
 
 class DnsBeaconing(Attack):
-    """Malware on a laptop phones home every ~60s via odd-looking DNS lookups — day and night."""
+    """Malware phones home every few minutes with jitter, via encoded subdomains of one domain.
+
+    Mostly ordinary A lookups (only some TXT), so the record type alone gives nothing away: the
+    tell is the rhythm, and a stream of never-repeating subdomains under a brand-new domain.
+    """
 
     attack_type = "dns_beaconing"
 
@@ -282,29 +288,46 @@ class DnsBeaconing(Attack):
         self.h = host
         self.c2_domain = f"{self.rng.choice(C2_WORDS)}-{self.rng.randint(10, 99)}.net"
         self.c2_ip = deterministic_public_ip(self.c2_domain)
-        self.targets.update({self.c2_domain, host.hostname})
-        self.description = f"{host.hostname} beaconing to command-and-control domain {self.c2_domain} every ~60s"
+        self.period_s = self.rng.randint(120, 300)
+        self._next = self.start + timedelta(seconds=self.rng.uniform(0, 59))
+        self.targets.update({self.c2_domain, self.c2_ip, host.hostname})
+        self.description = (
+            f"{host.hostname} beaconing to command-and-control domain {self.c2_domain} "
+            f"every ~{self.period_s // 60} min (with jitter)"
+        )
 
     def _step(self, minute):
+        out = []
         alphabet = string.ascii_lowercase + "234567"
-        t = minute + timedelta(seconds=self.rng.uniform(25, 35))  # ~60s period with jitter
-        sub = "".join(self.rng.choice(alphabet) for _ in range(self.rng.randint(16, 28)))
-        return [
-            self.f.dns(
-                t, client_ip=self.h.ip, query=f"{sub}.{self.c2_domain}", answer=None, qtype="TXT", key=self.h.hostname
-            ),
-            self.f.flow(
-                t + timedelta(milliseconds=self.rng.randint(40, 300)),
-                src_ip=self.h.ip,
-                dst_ip=self.c2_ip,
-                dst_port=443,
-                bytes_out=self.rng.randint(300, 900),
-                bytes_in=self.rng.randint(200, 600),
-                duration_ms=self.rng.randint(60, 250),
-                src_hostname=self.h.hostname,
-                key=self.h.hostname,
-            ),
-        ]
+        while self._next < minute + timedelta(minutes=1):
+            t = max(self._next, minute)
+            sub = "".join(self.rng.choice(alphabet) for _ in range(self.rng.randint(10, 16)))
+            txt = self.rng.random() < 0.3
+            out.append(
+                self.f.dns(
+                    t,
+                    client_ip=self.h.ip,
+                    query=f"{sub}.{self.c2_domain}",
+                    answer=None if txt else self.c2_ip,
+                    qtype="TXT" if txt else "A",
+                    key=self.h.hostname,
+                )
+            )
+            out.append(
+                self.f.flow(
+                    t + timedelta(milliseconds=self.rng.randint(40, 300)),
+                    src_ip=self.h.ip,
+                    dst_ip=self.c2_ip,
+                    dst_port=443,
+                    bytes_out=self.rng.randint(300, 900),
+                    bytes_in=self.rng.randint(200, 600),
+                    duration_ms=self.rng.randint(60, 250),
+                    src_hostname=self.h.hostname,
+                    key=self.h.hostname,
+                )
+            )
+            self._next += timedelta(seconds=self.period_s * self.rng.uniform(0.75, 1.25))
+        return out
 
 
 class AttackScheduler:

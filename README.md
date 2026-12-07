@@ -66,6 +66,7 @@ Other commands (`make help` lists them all):
 | `make batch` / `make trino-smoke` / `make trino-sql Q=...` | Start lakehouse + Trino / prove it / query it |
 | `make gold` / `make gold DAY=…` / `make dbt-docs` | Build + test the gold layer / one day / docs and lineage |
 | `make airflow` / `make airflow-gold DAY=…` / `make airflow-backfill FROM=… TO=…` / `make airflow-maintain` | Start Airflow (http://localhost:8080) / build a day / backfill a range / maintain the lake |
+| `make dataset` / `make detect` / `make alerts` / `make score` | 9-day story into Redpanda / run the detectors / show alerts / score them against the answer key |
 | `make schemas` | Register every contract version (compatibility-checked); prove a breaking change is refused |
 | `make demo-day2` | Day 2: new attacks + the firewall upgrade at noon (network contract v1 → v2) |
 | `make lake-up` / `make lake-smoke` | Start the lakehouse / prove it works |
@@ -289,6 +290,103 @@ Airflow 3.3 (`standalone`) runs in its own container on the batch profile, with 
 - **The DAG logic is plain Python** (`nw_common.py`: date parsing, SQL, the dbt command), unit-tested without Airflow. A separate CI job installs Airflow 3.3.2 and checks that every DAG imports and keeps its shape. Before shipping, each DAG was also run end to end with `dag.test()` against a stubbed Trino.
 - **Strict date parsing before anything reaches SQL or a shell:** a param like `2026-12-08'; DROP TABLE …` is rejected, and there's a test for it.
 
+## Stage 5: catching the attacks
+
+```bash
+make reset && make up                  # start clean (wipes the old two-day dataset)
+make dataset                           # 9 simulated days into Redpanda (~2 min)
+make stream                            # Spark ingests all of it; Ctrl+C once it has caught up
+make stream-stop && make airflow       # swap the stream for the batch stack
+make gold FULL=1                       # gold layer + the six detectors
+make alerts                            # what fired, most serious first
+make score                             # mark the detectors' homework against the answer key
+```
+
+### The setup: a clean week, then two bad days
+
+Detection needs to know what *normal* looks like, so the dataset is a nine-day story: a **clean training week** (Mon 30 Nov to Sun 6 Dec: five working days and a quiet weekend, no attacks) followed by the two attack days. Baselines and "what's normal" sets are learned **only** from the training week (`baseline_until`), and detectors only run on the days after it. Training on days that contain attacks would teach the system that attacks are normal.
+
+The attacks were also made **quieter** before any detector was written, so a detector catching them actually means something. On 8 Dec the four attacks are 59, 80, 98 and 43 events hidden among 553,000 normal ones:
+
+| Attack | Before | After |
+|---|---|---|
+| Password guessing | 15–45 guesses a minute at one account | A *spray*: 1–4 guesses a minute across 8 accounts |
+| Insider | Every other department's share, 50–400 MB uploads every minute | One foreign share, a few files a minute, a 12–60 MB upload every 5–10 min |
+| Lateral movement | 10–30 connections a minute to hundreds of machines | 0–3 a minute to a short hit list of 7–11 machines |
+| Beaconing | A TXT lookup every 60 s | A lookup every 2–5 min with ±25% jitter, mostly ordinary A records |
+
+The simulator's tests now pin "quiet" down as properties: never more than 4 guesses a minute, no single upload over 60 MB, a hit list of 11 machines at most, beacons minutes apart and jittered.
+
+The normal traffic contains deliberate **red herrings**: the 01:00 backup moving hundreds of MB, `mon01` touching every machine every 5 minutes (which looks exactly like a scan), git pushes, Friday payroll traffic, night owls reading files after hours, typo'd passwords from home.
+
+### Six detectors, one alerts table
+
+Five rules, each aimed at a known technique, plus one generic statistical detector that doesn't know what it's looking for:
+
+| Detector | Fires when | Why it ignores the red herrings |
+|---|---|---|
+| `password_spray` | An outside IP fails ≥ 5 logins across ≥ 3 accounts in a day. **Critical** if it then gets in | No innocent outside IP failed more than once an hour in training |
+| `exfiltration` | A device sends ≥ 50 MB in a day to an outside address that ≤ 3 of our machines used in training | The backup is internal; popular services are used by dozens of machines |
+| `unusual_share_access` | Someone reads ≥ 3 files from another department's share they never opened in training | Doesn't use out-of-hours reading on its own (night owls) |
+| `lateral_movement` | A device reaches ≥ 3 machines on admin ports (SMB/RPC/RDP/SSH) it never reached in training | `mon01` uses SNMP, not admin ports; ports rather than `app_protocol`, which only exists after the noon upgrade |
+| `dns_beaconing` | One device asks for ≥ 10 never-repeating names under one domain in a day | Real lookups repeat a handful of names; rhythm (gap regularity) sets the severity |
+| `behaviour_anomaly` | A device-hour is ≥ 4 floored standard deviations above that device's own normal on **two or more** measures | Requires corroboration; floors stop "0 every night, then 1" from scoring infinity |
+
+Every alert lands in `lake.detections.alerts` with a severity, the entities involved, when the evidence starts and ends, `detected_at` (the moment the threshold was crossed, i.e. when a streaming version of the rule would have fired), and a one-line explanation, for example:
+
+> 51 failed logins against 8 accounts from outside address 104.187.39.237 in 19 min; it then logged in successfully as grobinson. Treat that account as compromised.
+
+> SAL-L015 sent 216.6 MB in 5 uploads to upload.sharevault-transfer.io (52.201.212.199), an address none of our machines used in the training week. Its busiest hour of outside uploads in training was 1.7 MB.
+
+The detectors run inside the daily Airflow build (gold, then detections) for that day only, so re-running a day replaces its alerts.
+
+### Scoring against the answer key
+
+The simulator records what it really did on the ground-truth topic. `make score` loads that into `lake.evaluation.ground_truth`, and the evaluation models match each alert to the attacks it was about (shared entity + overlapping time). They're tagged `evaluation` and **excluded from every production build**, and a test fails if any detector even mentions the answer key.
+
+**Verified** on the full pipeline (simulator → Redpanda → Spark → Iceberg → Trino/dbt), identical to the DuckDB sandbox run:
+
+| | |
+|---|---|
+| Attacks caught | **8 / 8** |
+| Alerts | 15, all real: **0 false alarms** over 2 days |
+| Median time to detect | ~3 min after the attack started (Trino's `approx_percentile`; 2.3 interpolated) |
+| Slowest | 38.9 min (the slower beacon: 10 distinct names at ~4.4 min apart) |
+
+| Attack | Caught by | Severity | Minutes to detect |
+|---|---|---|---|
+| 7 Dec insider (hidden under the 01:00 backup) | exfiltration, unusual_share_access, behaviour_anomaly | critical | 0.3 |
+| 7 Dec password spray (succeeded) | password_spray | critical | 1.3 |
+| 7 Dec lateral movement | lateral_movement, behaviour_anomaly | critical | 0.3 |
+| 7 Dec DNS beaconing | dns_beaconing | high | 27.3 |
+| 8 Dec insider | exfiltration, unusual_share_access, behaviour_anomaly | critical | 12.8 |
+| 8 Dec password spray | password_spray | high | 3.2 |
+| 8 Dec DNS beaconing | dns_beaconing | high | 38.9 |
+| 8 Dec lateral movement (after the noon upgrade) | lateral_movement, behaviour_anomaly | high | 1.4 |
+
+Two bugs the real run caught that the sandbox didn't: the two tests *on* the answer-key source weren't covered by the `evaluation` tag (models were, source tests weren't), so a production build tried to read a schema that only `make score` creates; and Trino renders doubles as text in scientific notation ("3.524E2 MB"), so every number in a summary now goes through `format('%.1f', …)`.
+
+Every attack was caught by at least one rule, and the insiders and Day 1's lateral movement by two or three detectors at once (defence in depth).
+
+### The honest part
+
+A perfect score on simulated data says as much about the simulation as the detectors. Real companies are messier: people *do* legitimately open other teams' shares, and new SaaS tools appear daily. So the useful results are the trade-offs:
+
+**Sensitivity of the generic detector** (false alarms over the 2 scored days):
+
+| `behaviour_anomaly` rule | Real alerts | False alarms | Precision |
+|---|---|---|---|
+| **2 measures ≥ 4σ (shipped)** | 5 | **0** | 1.00 |
+| 2 measures ≥ 2σ | 7 | 3 | 0.85 |
+| any 1 measure ≥ 4σ | 7 | 27 | 0.39 |
+| any 1 measure ≥ 3σ | 7 | 96 | 0.15 |
+
+Trusting any single unusual number buries 7 real hits under 96 false ones; requiring two measures to agree removes the noise at the cost of two marginal hits. On its own the statistical detector catches 4 of 8 attacks (both insiders, both bursts of lateral probing at their noisiest); the rules catch the rest. That's the case for running both.
+
+**What would get through:** a spray of one guess per account per hour from rotating IPs; exfiltration under 50 MB a day, or to a popular cloud storage service; beaconing through a popular domain (domain fronting); lateral movement along paths the device already uses. Each has a known counter (cross-IP correlation, per-user upload baselines, JA3/SNI analysis, graph-based peer analysis) and is the next thing to build.
+
+**How it was built:** every threshold was checked against the clean week before it was written down (for example: the most any innocent device sent to one outside address in nine days was 2.8 MB; insiders sent 216 and 352 MB). The dbt models were then run end to end on a DuckDB copy of the lake before touching Trino, to validate the logic, the thresholds and the scorecard in seconds.
+
 ## Topics
 
 | Topic | Partitions | Key | Contents |
@@ -379,7 +477,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 | 2 | Spark Structured Streaming: parsing, normalisation, enrichment, watermarks, dedup | Done |
 | 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | Done |
 | 4 | Trino; dbt models + tests (gold layer); Airflow orchestration and backfills | Done |
-| 5 | Behavioural detection, alerts topic, incident summaries, precision/recall evaluation | |
+| 5 | Quieter attacks, a clean training week, six detectors, plain-English alerts, scored against ground truth | Done |
 | 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
 
 ## Project layout
@@ -402,6 +500,9 @@ src/nightswatch/tools/      peek, verify_stage2 (raw vs clean proof), schemas (c
 src/nightswatch/analytics/  Trino client, SQL runner, Trino smoke test
 dbt/                        gold layer: seeds, staging, 6 gold models, tests, docs
 airflow/dags/               gold_daily, backfill, lake_maintenance DAGs + nw_common.py (tested helpers)
+dbt/models/detections/      Stage 5: training sets, six detectors, the alerts table
+dbt/models/evaluation/      Stage 5: answer key matching, per-attack and per-detector scorecards
+src/nightswatch/evaluation/ load the answer key, print alerts, print the scorecard
 docker/airflow/             Airflow 3.3 image: Trino provider + dbt-trino in its own venv
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
 .github/workflows/ci.yml    GitHub Actions: lint, full test suite incl. Spark, dbt parse, Airflow DAG checks

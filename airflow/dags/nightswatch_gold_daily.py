@@ -6,8 +6,9 @@ Rebuilds the dbt gold layer for **one day** of silver events.
 1. **pick_day**: the `run_date` param if you give one, otherwise the scheduled day.
 2. **check_silver**: asks Trino how many silver events that day has. Zero means nothing has landed
    yet, so the run is **skipped**, not failed, and dbt never runs against an empty day.
-3. **dbt_build**: `dbt build` for that day only: incremental `MERGE`s plus every test. Re-running a
-   day replaces its rows, so retries are safe.
+3. **dbt_build**: `dbt build` for that day only: the gold layer, then the six detectors (Stage 5),
+   with every test. Re-running a day replaces its rows and alerts, so retries are safe. The
+   evaluation models are excluded: production never has the answer key.
 
 The simulator's days (7 and 8 Dec 2026) are ahead of the wall clock, so trigger with
 `{"run_date": "2026-12-08"}` (or `make airflow-gold DAY=2026-12-08`).

@@ -40,7 +40,7 @@ def test_dbt_command_builds_one_day_without_seeds():
     cmd = nw.dbt_build_command("2026-12-08")
     assert " build --profiles-dir . " in cmd
     assert """--vars '{"run_date": "2026-12-08"}'""" in cmd
-    assert cmd.endswith("--exclude resource_type:seed")
+    assert cmd.endswith("--exclude resource_type:seed tag:evaluation"), "production never reads the answer key"
     with pytest.raises(ValueError):
         nw.dbt_build_command("tomorrow; rm -rf /")
 

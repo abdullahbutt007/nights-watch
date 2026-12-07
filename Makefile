@@ -2,14 +2,15 @@
 PY ?= .venv/bin/python
 TOOLS = docker compose --profile stream run --rm spark-tools
 DBT = cd dbt && ../.venv/bin/dbt
-DBT_VARS = $(if $(DAY),--vars '{run_date: "$(DAY)"}' --exclude resource_type:seed,) $(if $(FULL),--full-refresh,)
+# Production builds never touch the evaluation models (they read the answer key): see make score.
+DBT_VARS = $(if $(DAY),--vars '{run_date: "$(DAY)"}' --exclude resource_type:seed tag:evaluation,--exclude tag:evaluation) $(if $(FULL),--full-refresh,)
 
 .DEFAULT_GOAL := help
 .PHONY: help setup up down reset status topics simulate demo sample bench peek test lint \
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
-	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2 \
+	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2 dataset \
 	batch trino-smoke trino-sql gold gold-test dbt-docs \
-	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain
+	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain detect alerts score
 
 help: ## Show this help
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -51,6 +52,11 @@ demo: ## Scripted demo day: one of each attack type, streamed at 120x
 
 demo-day2: ## Day 2 (8 Dec): new attacks + a firewall upgrade at noon (network contract v1 -> v2)
 	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/demo_day2.yaml --duration 20h --speed 120
+
+dataset: ## Generate the full 9-day story into Redpanda: a clean history week, then the two attack days
+	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/history.yaml --duration 7d --speed 0
+	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/demo.yaml --duration 24h --speed 0
+	$(PY) -m nightswatch.simulator --sink kafka --scenario scenarios/demo_day2.yaml --duration 24h --speed 0
 
 sample: ## No Kafka needed: write one simulated day to data/sample/*.jsonl
 	$(PY) -m nightswatch.simulator --sink jsonl --duration 24h --speed 0
@@ -135,7 +141,19 @@ gold: ## Build + test the gold layer. One day: make gold DAY=2026-12-08. From sc
 	$(DBT) build --profiles-dir . $(DBT_VARS)
 
 gold-test: ## Run the dbt tests only
-	$(DBT) test --profiles-dir .
+	$(DBT) test --profiles-dir . --exclude tag:evaluation
+
+# ---------------------------------------------------------------- Stage 5: detection
+detect: ## Run the six detectors (+ their tests) over the days after the training window
+	$(DBT) build --profiles-dir . --select path:models/detections $(if $(FULL),--full-refresh,)
+
+alerts: ## Show the alerts, most serious first: make alerts (or DAY=2026-12-08)
+	$(PY) -m nightswatch.evaluation.alerts $(DAY)
+
+score: ## Mark the detectors' homework: load the answer key, build the scorecard, print it
+	$(PY) -m nightswatch.evaluation.load_truth
+	$(DBT) build --profiles-dir . --select tag:evaluation
+	$(PY) -m nightswatch.evaluation.report
 
 dbt-docs: ## Generate dbt docs + lineage graph and serve them on http://localhost:8580
 	$(DBT) docs generate --profiles-dir . && ../.venv/bin/dbt docs serve --profiles-dir . --host 127.0.0.1 --port 8580
