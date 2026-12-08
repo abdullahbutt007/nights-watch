@@ -12,6 +12,25 @@
 
 ---
 
+## Benchmarks
+
+Measured on a MacBook Air M4 with everything running in Docker; full results and method in [docs/benchmarks.md](docs/benchmarks.md) (`make benchmark` regenerates them).
+
+| Stage | Result |
+|---|---|
+| Simulator | **77.9k events/s** generated: a full weekday (553k events) in 7.1 s |
+| Spark Structured Streaming | **~18k events/s** replaying a day-long backlog (Stage 2) |
+| Lake ingest (bronze and silver) | 3.9M rows in ~8 min, **~8.3k rows/s**: exactly the configured ceiling (500k rows per 60 s commit), so the writers kept pace with their cap |
+| Trino over the lake | **50–100 ms** for counts and aggregates over all 3.9M events; one day reads 550k rows instead of 3.9M (partition pruning) |
+| dbt daily build | **24.8 s** for gold + six detectors: 10 models and 37 tests |
+| Console API | **100–620 ms** per view, including the Trino round trip |
+
+**Next optimisation, found by the benchmark:** looking up one device's hour still reads 382k rows (most of that day). Within a day, files aren't sorted by device or time, so Iceberg's min/max stats can't skip any. An Iceberg sort order on `(src_host, event_time)` with smaller row groups would let lookups like the alert drawer read a fraction of that.
+
+## Cleaning up
+
+`make uninstall` removes everything the project put on your machine (every container, data volume and Docker image, the virtualenv and generated data) and keeps the code. It lists what will go, with sizes, and deletes nothing until you type `yes`.
+
 ## The scenario
 
 **Meridian Logistics** is a fictional UK logistics firm: 200 employees across Finance, Engineering, Sales, HR and Operations, each with a laptop, plus 16 servers (domain controller, file server, payroll, Git, CRM, VPN gateway, backups…).

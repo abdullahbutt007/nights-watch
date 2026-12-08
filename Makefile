@@ -10,7 +10,7 @@ DBT_VARS = $(if $(DAY),--vars '{run_date: "$(DAY)"}' --exclude resource_type:see
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
 	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2 dataset \
 	batch trino-smoke trino-sql gold gold-test dbt-docs \
-	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain detect alerts score console
+	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain detect alerts score console benchmark uninstall
 
 help: ## Show this help
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -63,6 +63,12 @@ sample: ## No Kafka needed: write one simulated day to data/sample/*.jsonl
 
 bench: ## Max producer throughput into Redpanda (one sim-day, as fast as possible)
 	$(PY) -m nightswatch.simulator --sink kafka --duration 24h --speed 0
+
+uninstall: ## Remove everything this project put on your machine (images, volumes, venv, data), keep the code. Asks first
+	@bash scripts/uninstall.sh
+
+benchmark: ## Measure simulator, lake ingest, Trino queries, dbt and the console API -> docs/benchmarks.md
+	$(PY) -m nightswatch.tools.benchmark
 
 peek: ## Read records back: make peek TOPIC=nw.raw.auth N=3
 	$(PY) -m nightswatch.tools.peek $(or $(TOPIC),nw.raw.auth) -n $(or $(N),3)
