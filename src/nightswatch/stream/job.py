@@ -77,7 +77,7 @@ def known_versions(cfg: dict, event_type: str, topic: str) -> list[tuple[int | N
     return _VERSIONS_CACHE[topic]
 
 
-def read_raw(spark: SparkSession, cfg: dict, event_type: str, topic: str) -> DataFrame:
+def read_raw(spark: SparkSession, cfg: dict, event_type: str, topic: str, max_offsets: int | None = None) -> DataFrame:
     """Kafka -> decoded Avro fields as columns (+ Kafka metadata).
 
     Each message is decoded with the schema version that wrote it (see decode.py). PERMISSIVE mode
@@ -90,7 +90,7 @@ def read_raw(spark: SparkSession, cfg: dict, event_type: str, topic: str) -> Dat
         .option("kafka.bootstrap.servers", k["bootstrap_servers"])
         .option("subscribe", topic)
         .option("startingOffsets", k["starting_offsets"])
-        .option("maxOffsetsPerTrigger", k["max_offsets_per_trigger"])
+        .option("maxOffsetsPerTrigger", max_offsets or k["max_offsets_per_trigger"])
         .option("failOnDataLoss", "false")
         .load()
     )
@@ -142,8 +142,8 @@ def start(cfg: dict, spark: SparkSession):
     k, p, paths = cfg["kafka"], cfg["processing"], cfg["paths"]
     assets, users = load_reference(spark, cfg)
 
-    def parsed(watermark: str | None = None) -> DataFrame:
-        raw = {t: read_raw(spark, cfg, t, topic) for t, topic in k["sources"].items()}
+    def parsed(watermark: str | None = None, max_offsets: int | None = None) -> DataFrame:
+        raw = {t: read_raw(spark, cfg, t, topic, max_offsets) for t, topic in k["sources"].items()}
         return normalise(raw, assets, users, p["local_timezone"], int(p["syslog_year"]), watermark)
 
     ckpt = Path(paths["checkpoints"])
@@ -159,7 +159,13 @@ def start(cfg: dict, spark: SparkSession):
         .trigger(processingTime=p["trigger"])
         .start()
     )
-    quarantine = parsed().filter(F.col("dq_error").isNotNull()).withColumn("processed_at", F.current_timestamp())
+    # The quarantine query triggers 12x less often than the clean one, so it gets a 12x bigger cap:
+    # with the same cap it had 1/12th the throughput and took 33 min to catch up on a 9-day replay.
+    quarantine = (
+        parsed(max_offsets=p.get("quarantine_max_offsets_per_trigger"))
+        .filter(F.col("dq_error").isNotNull())
+        .withColumn("processed_at", F.current_timestamp())
+    )
     q_quarantine = (
         to_kafka(quarantine, F.coalesce("kafka_topic", F.lit("unknown")))
         .writeStream.format("kafka")

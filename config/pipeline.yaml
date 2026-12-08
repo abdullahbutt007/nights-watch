@@ -18,6 +18,7 @@ kafka:
 processing:
   trigger: 5 seconds                    # clean stream micro-batch interval
   quarantine_trigger: 60 seconds        # rejects aren't urgent: bigger, rarer batches = far less overhead
+  quarantine_max_offsets_per_trigger: 720000   # per topic: 12x the clean cap for a 12x slower trigger, so it keeps pace
   watermark: 20 minutes                 # how long (in event time) we wait for stragglers;
                                         # simulator delivers events up to 15 minutes late
   local_timezone: Europe/London         # for log sources that write local time with no offset

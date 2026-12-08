@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Night's Watch · security console</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23338ced' d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z'/></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="shield" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path class="eye" d="M7.5 12c1.2-2 2.7-3 4.5-3s3.3 1 4.5 3c-1.2 2-2.7 3-4.5 3s-3.3-1-4.5-3z"/><circle class="pupil" cx="12" cy="12" r="1.4"/></svg>
+      <div>
+        <div class="brand-name">NIGHT'S WATCH</div>
+        <div class="brand-sub">Security operations console · Meridian Logistics <span class="muted">(simulated)</span></div>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <a href="#overview" data-view="overview" role="tab">Overview</a>
+      <a href="#replay" data-view="replay" role="tab">Replay</a>
+      <a href="#lateral" data-view="lateral" role="tab">Lateral movement</a>
+      <a href="#heatmap" data-view="heatmap" role="tab">Heatmap</a>
+      <a href="#pipeline" data-view="pipeline" role="tab">Pipeline</a>
+    </nav>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
+  </header>
+
+  <main>
+    <!-- OVERVIEW -->
+    <section class="view" id="view-overview">
+      <div class="kpis" id="kpis"></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Alerts</h2>
+            <div class="filters" id="alert-filters"></div>
+          </div>
+          <div class="feed" id="feed"></div>
+        </div>
+        <div class="stack">
+          <div class="card">
+            <div class="card-head"><h2>Every attack, and when it was caught</h2></div>
+            <p class="hint">Grey bar: the attack, from its first minute (0) to its last, per the answer key. Marks: the moment each detector fired.</p>
+            <div class="chart" id="chart-timing" style="height: 380px"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Detectors</h2></div>
+            <div id="detectors"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- REPLAY -->
+    <section class="view" id="view-replay">
+      <div class="card replay-bar">
+        <div class="seg" id="replay-day"></div>
+        <button class="play" id="replay-play" aria-label="Play">▶</button>
+        <div class="clock" id="replay-clock">00:00</div>
+        <input type="range" id="replay-scrub" min="0" max="1439" value="0" aria-label="Time of day">
+        <div class="seg" id="replay-speed"></div>
+      </div>
+      <div class="replay-grid">
+        <div class="card">
+          <div class="card-head"><h2>Events per minute</h2><div class="legend-inline" id="replay-legend"></div></div>
+          <div class="chart" id="chart-replay" style="height: 420px"></div>
+          <div class="counters" id="replay-counters"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Live alert feed</h2></div>
+          <div class="live" id="replay-feed"><div class="empty">Press ▶ and watch the day unfold. Alerts appear here the moment each detector fires.</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LATERAL -->
+    <section class="view" id="view-lateral">
+      <div class="incidents" id="lateral-incidents"></div>
+      <div class="grid-2 lateral-grid">
+        <div class="card">
+          <div class="card-head"><h2 id="lateral-title">Lateral movement</h2><div class="legend-inline" id="lateral-legend"></div></div>
+          <div class="chart" id="chart-lateral" style="height: 560px"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>What it touched</h2></div>
+          <p class="summary" id="lateral-summary"></p>
+          <div id="lateral-table"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- HEATMAP -->
+    <section class="view" id="view-heatmap">
+      <div class="card">
+        <div class="card-head">
+          <h2>Every device, every hour, nine days</h2>
+          <div class="seg" id="heatmap-mode"></div>
+        </div>
+        <p class="hint">Each row is a machine (grouped by department), each column an hour. Brightness is activity. Glowing rings are alerts. Drag the slider under the chart to zoom into a day.</p>
+        <div class="chart" id="chart-heatmap" style="height: 720px"></div>
+      </div>
+    </section>
+
+    <!-- PIPELINE -->
+    <section class="view" id="view-pipeline">
+      <div class="kpis" id="pipeline-kpis"></div>
+      <div class="card">
+        <div class="card-head"><h2>Events per hour, by source</h2><div class="legend-inline" id="volume-legend"></div></div>
+        <p class="hint">Office hours, quiet nights and a weekend: the rhythm the detectors learned as normal. Shaded: the two scored days.</p>
+        <div class="chart" id="chart-volume" style="height: 320px"></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Schema evolution, live: contract v1 → v2</h2></div>
+          <p class="hint">At noon on 8 Dec the firewall upgrade added <code>app_protocol</code>. Both versions flowed through the same pipeline with no downtime, each decoded with the schema that wrote it.</p>
+          <div class="chart" id="chart-versions" style="height: 280px"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Iceberg tables</h2></div>
+          <p class="hint">Straight from Iceberg's own metadata tables, through Trino.</p>
+          <div id="storage"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ALERT DRAWER -->
+  <div class="scrim" id="scrim"></div>
+  <aside class="drawer" id="drawer" aria-hidden="true">
+    <button class="close" id="drawer-close" aria-label="Close">✕</button>
+    <div id="drawer-body"></div>
+  </aside>
+
+  <script src="/static/vendor/echarts.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -4,7 +4,11 @@
 
 **A real-time security data platform.** Night's Watch ingests a continuous stream of security telemetry from a simulated 200-person company, cleans and stores it in a lakehouse, and runs behavioural anomaly detection on top to catch attacks as they happen.
 
-> Status: **Stage 3 of 6 complete.** Done: telemetry simulator, streaming backbone and data contracts (Stage 1); real-time normalisation, enrichment and deduplication with Spark Structured Streaming (Stage 2); an Iceberg lakehouse on S3-compatible storage with exactly-once bronze, idempotent silver and governed schema evolution, verified record by record against Kafka (Stage 3).
+**Result:** across two attack days hidden in nine days of telemetry (3.9M events), it catches **8 of 8 attacks with 0 false alarms**, most within minutes of them starting, and explains every alert in plain English. Scored honestly against a ground-truth answer key the detectors never see.
+
+![The Night's Watch security console](docs/img/console-overview.webp)
+
+> Status: **Stages 1–5 complete; Stage 6 (polish and launch) in progress.** Telemetry simulator with data contracts (1) → Spark Structured Streaming (2) → Iceberg lakehouse with exactly-once bronze and governed schema evolution (3) → Trino, a tested dbt gold layer and Airflow orchestration (4) → six detectors scored against ground truth (5) → a security console (6).
 
 ---
 
@@ -18,27 +22,30 @@ Then attacks are quietly injected into the stream:
 
 | Attack | What it looks like in the data |
 |---|---|
-| `brute_force` | An external IP fires 15–45 failed VPN logins a minute at one account; sometimes it gets in |
-| `insider_exfil` | An employee bulk-reads file shares they never normally touch, at night, and uploads hundreds of MB to an external site — timed to hide under the backup window |
-| `lateral_movement` | A compromised laptop scans internal hosts on SMB/RDP/SSH and tries harvested credentials over NTLM |
-| `dns_beaconing` | Malware phones home every ~60 s via random-looking DNS lookups — day and night |
+| `brute_force` | A low-and-slow password spray from one outside IP: 1–4 guesses a minute across 8 accounts; sometimes it gets in |
+| `insider_exfil` | An employee reads files out of hours, including one other department's share, and drip-feeds them to an outside file-transfer site in 12–60 MB uploads, timed to hide under the backup window |
+| `lateral_movement` | A compromised laptop probes a short hit list of 7–11 machines on SMB/RPC/RDP/SSH, a couple of attempts a minute, and tries harvested credentials over NTLM |
+| `dns_beaconing` | Malware phones home every 2–5 minutes with jitter, through never-repeating subdomains of one domain |
 
-Every attack writes a **ground-truth label** to its own topic. Detection never sees it; it exists so we can measure precision and recall honestly in Stage 5.
+The attacks are deliberately quiet: on 8 Dec, four attacks add up to 280 events among 553,000 normal ones.
 
-## Architecture (target)
+Every attack writes a **ground-truth label** to its own topic. Detection never sees it; it exists so precision and recall can be measured honestly (Stage 5).
+
+## Architecture
 
 ```
-Simulator ──► Redpanda (Kafka API + Schema Registry) ──► Spark Structured Streaming ──► Iceberg lakehouse (SeaweedFS S3)
-                    │                                                                        │
-                    └── DLQ (contract violations)                         Trino + dbt ◄──────┘
-                                                                              │
-                                              Airflow (baselines, compaction, backfills)
-                                                                              │
-                                     Detection ──► alerts topic ──► Threat dashboard + incident summaries
-                                                        Prometheus + Grafana (throughput, lag, latency)
+Simulator ──► Redpanda (Kafka API + Schema Registry) ──► Spark Structured Streaming ──► Iceberg lakehouse
+ (data contracts,   │                                     (parse, enrich, dedup,         bronze · silver
+  chaos, ground     └── DLQ (contract violations)          per-source watermarks)        (SeaweedFS S3, REST catalog)
+  truth)                                                                                        │
+                                                                                                ▼
+                                   Airflow ──► dbt on Trino: gold layer ──► six detectors ──► alerts table
+                                   (daily build, backfills,                                        │
+                                    nightly maintenance)            answer key ──► scorecard        ▼
+                                                                                   Security console (FastAPI + single-page app)
 ```
 
-**Built so far:** Simulator → Redpanda → Schema Registry (DLQ, ground truth) → Spark Structured Streaming → `nw.events.clean` / `nw.events.quarantine`, plus the lakehouse foundations (SeaweedFS + Iceberg REST catalog).
+**Built:** all of the above. Planned for the rest of Stage 6: metrics for the pipeline itself (throughput, lag, latency), benchmarks, Terraform and a demo video.
 
 ## Quick start
 
@@ -66,6 +73,7 @@ Other commands (`make help` lists them all):
 | `make batch` / `make trino-smoke` / `make trino-sql Q=...` | Start lakehouse + Trino / prove it / query it |
 | `make gold` / `make gold DAY=…` / `make dbt-docs` | Build + test the gold layer / one day / docs and lineage |
 | `make airflow` / `make airflow-gold DAY=…` / `make airflow-backfill FROM=… TO=…` / `make airflow-maintain` | Start Airflow (http://localhost:8080) / build a day / backfill a range / maintain the lake |
+| `make console` | The security console on http://localhost:8600 |
 | `make dataset` / `make detect` / `make alerts` / `make score` | 9-day story into Redpanda / run the detectors / show alerts / score them against the answer key |
 | `make schemas` | Register every contract version (compatibility-checked); prove a breaking change is refused |
 | `make demo-day2` | Day 2: new attacks + the firewall upgrade at noon (network contract v1 → v2) |
@@ -213,7 +221,9 @@ Why decoding by id matters: Avro bytes aren't self-describing, so reading v1 byt
 | Silver | 628,605 network events: **437,404 written as v1, 191,201 as v2**; `app_protocol` present on exactly the v2 ones, **0 mismatches**, every row traced to its raw bytes |
 | End to end | `make verify` 7/7 (1,103,611 raw → 1,098,263 clean, 5,348 duplicates removed); `make lake-verify` **9/9** |
 
-Why add the field at all? After the upgrade, normal traffic is almost entirely `https`, `snmp` and `ssh`, while **241 `smb`, 140 `msrpc` and 132 `rdp`** flows stand out: almost all of them are day 2's lateral-movement scan. A quiet attack becomes visible in a single column, which is exactly the kind of signal Stage 5 will use.
+(Numbers from the Stage 3 run, on the original two-day dataset.)
+
+Why add the field at all? In that run, normal traffic after the upgrade was almost entirely `https`, `snmp` and `ssh`, while the (then much noisier) lateral-movement scan stood out as hundreds of `smb`, `msrpc` and `rdp` flows. Stage 5's detector deliberately doesn't depend on it, though: the column only exists after noon on 8 Dec, so lateral movement is detected by **port**, which works on both contract versions.
 
 ## Stage 4: analytics on the lakehouse
 
@@ -256,7 +266,7 @@ The asset inventory, staff directory and share ownership are dbt **seeds** (`lak
 - **Every model is safe to re-run.** The daily and hourly models are incremental `MERGE`s on their natural key, so rebuilding a day (Airflow retry, backfill) replaces rows and never duplicates them.
 - **One day at a time:** with `run_date` set, the staging model reads only that day's slice of silver, so a daily build doesn't scan history.
 - **Baselines on a dense grid:** every device × every hour, with silent hours counted as zero. Averaging only active hours would make "normal" look busier than it is, and blunt every anomaly score built on it.
-- **`baseline_until`:** baselines can be computed from days before an attack only. Training on data that contains the attacks would teach the model they're normal. Stage 5 uses this.
+- **`baseline_until`:** baselines can be computed from days before an attack only. Training on data that contains the attacks would teach the model they're normal. Stage 5 trains on the clean week (30 Nov–6 Dec) this way.
 - **Staging is ephemeral** (inlined CTEs), so the catalog holds only things people should query.
 
 ### Airflow: orchestration
@@ -374,18 +384,61 @@ A perfect score on simulated data says as much about the simulation as the detec
 
 **Sensitivity of the generic detector** (false alarms over the 2 scored days):
 
-| `behaviour_anomaly` rule | Real alerts | False alarms | Precision |
-|---|---|---|---|
-| **2 measures ≥ 4σ (shipped)** | 5 | **0** | 1.00 |
-| 2 measures ≥ 2σ | 7 | 3 | 0.85 |
-| any 1 measure ≥ 4σ | 7 | 27 | 0.39 |
-| any 1 measure ≥ 3σ | 7 | 96 | 0.15 |
+| `behaviour_anomaly` rule | Real alerts | False alarms | Detector precision | Whole-system precision |
+|---|---|---|---|---|
+| **2 measures ≥ 4σ (shipped)** | 5 | **0** | 1.00 | 1.00 |
+| 2 measures ≥ 2σ | 7 | 3 | 0.70 | 0.85 |
+| any 1 measure ≥ 4σ | 7 | 27 | 0.21 | 0.39 |
+| any 1 measure ≥ 3σ | 7 | 96 | 0.07 | 0.15 |
+
+(Whole-system precision includes the other five detectors' alerts, which are all real.)
 
 Trusting any single unusual number buries 7 real hits under 96 false ones; requiring two measures to agree removes the noise at the cost of two marginal hits. On its own the statistical detector catches 4 of 8 attacks (both insiders, both bursts of lateral probing at their noisiest); the rules catch the rest. That's the case for running both.
 
 **What would get through:** a spray of one guess per account per hour from rotating IPs; exfiltration under 50 MB a day, or to a popular cloud storage service; beaconing through a popular domain (domain fronting); lateral movement along paths the device already uses. Each has a known counter (cross-IP correlation, per-user upload baselines, JA3/SNI analysis, graph-based peer analysis) and is the next thing to build.
 
 **How it was built:** every threshold was checked against the clean week before it was written down (for example: the most any innocent device sent to one outside address in nine days was 2.8 MB; insiders sent 216 and 352 MB). The dbt models were then run end to end on a DuckDB copy of the lake before touching Trino, to validate the logic, the thresholds and the scorecard in seconds.
+
+## Stage 6: the security console
+
+```bash
+make airflow        # (or make batch) Trino must be up
+make console        # http://localhost:8600
+```
+
+A small read-only **FastAPI** service over the lakehouse (every endpoint is a query through Trino) and a hand-built single-page app on top, with charts in ECharts (vendored, so it works offline). No framework, no build step (`src/nightswatch/console`).
+
+| View | What it does |
+|---|---|
+| **Overview** | Headline numbers, the alert feed (filter by severity and day), when each attack was caught, and how each detector performed |
+| **Alert drawer** | Click any alert: the summary, when the evidence started, when the detector fired, activity minute by minute, and **the actual log lines from silver** the detector saw. Lateral-movement alerts also get a graph of every machine reached |
+| **Replay** | Press play and an attack day unfolds minute by minute: traffic by source, attacks lighting up as they start, a marker where each alert fires, and a live alert feed |
+| **Lateral movement** | An interactive graph per incident: the compromised device, every machine it probed on admin ports, the ones it **logged into**, and the machines it normally uses |
+| **Heatmap** | Every device × every hour for nine days (~46k cells): the office-hours rhythm, the quiet weekend, and alerts glowing where they fired. Zoom into any day; click a ring to open its alert |
+| **Pipeline** | Bronze → silver counts, dead letters and quarantine, events per hour by source, the live v1 → v2 contract switch, and Iceberg's own file and snapshot metadata |
+
+![Clicking an alert: the evidence behind it, straight from silver](docs/img/console-drawer.webp)
+
+![Replaying 8 December: attacks light up, alerts fire](docs/img/console-replay.webp)
+
+![Lateral movement: the compromised laptop and every machine it reached](docs/img/console-lateral.webp)
+
+![Nine days, every device, every hour](docs/img/console-heatmap.webp)
+
+**Engineering notes:**
+- **Safe SQL:** every input is validated before it's used (days as `YYYY-MM-DD`, alert ids as hex), and every value read back from the lake and reused in a query is quoted. Tests try injection through both.
+- **One connection per worker thread:** the browser loads several views at once and FastAPI serves them in parallel, so a single shared connection broke under concurrent requests. Found while building it.
+- **Compact payloads:** the heatmap's 46k cells go out as `[hour, device, events]` triples with gzip: **5.5 MB → 153 KB**.
+- **"Unknown" is never shown as 0:** a missing table reads "–"; an empty quarantine reads "0" and says why.
+- An earlier version was a Streamlit app. It was replaced because Streamlit's page-reload model couldn't do drill-downs, replay or a draggable graph.
+
+![Pipeline: from raw bytes to clean events, and the live contract switch](docs/img/console-pipeline.webp)
+
+On the real run, the pipeline view showed bronze 3,919,384 → silver 3,896,627: the gap is 3,820 dead-lettered messages plus the duplicates the chaos layer injects. The quarantine table is empty because malformed messages never reach Spark: the producers' contract checks dead-letter them first. Showing that as "0" (not "unknown") and saying why is covered by a test.
+
+### Fixed along the way: a 33-minute quarantine backlog
+
+Replaying nine days showed the quarantine query taking 33 minutes to catch up while the clean stream finished in a few. Both read every raw event with the same 60k-per-topic cap, but the quarantine query triggers every 60 s and the clean one every 5 s, so it had **one twelfth** of the throughput. Live traffic never noticed, but a backlog did. The quarantine query now has its own cap, scaled to its trigger, and `tests/test_config.py` asserts that it can always keep pace with the clean stream.
 
 ## Topics
 
@@ -448,7 +501,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Watermark = 20 min, per source:** the simulator delivers events up to 15 minutes late. The watermark sits above that, so nothing legitimate is dropped (verified: 0 of 11,105 late events lost), while dedup state stays bounded (~58k ids at peak, flat over time). It's applied per source, not once after the union; see the backlog bug above.
 - **RocksDB state store:** dedup state lives off the JVM heap, which is the production choice when state grows.
 - **Two queries (clean, quarantine), not one:** each has its own checkpoint and can fail or restart independently. The cost is that both read and parse the full stream. The first live run showed it isn't negligible: the quarantine query spent ~2.6 s per 5-second batch to find almost nothing, competing with the clean query, which was running at 4.7–4.9 s per 5 s batch. So quarantine now runs every **60 s** (rejects aren't urgent, and bigger batches amortise Spark's fixed per-batch cost), and Spark gets 4 cores instead of 3.
-- **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes will be idempotent in Stage 3.
+- **Delivery guarantee:** Kafka → Spark is exactly-once via checkpointed offsets. Spark → Kafka is at-least-once (a crash mid-batch can re-send), which is why every event carries a stable `event_id` and downstream writes are idempotent (Stage 3's silver `MERGE`).
 - ~~**Known limitation:** the Avro schema ID in each message is ignored.~~ Fixed in Stage 3: every message is decoded with its writer schema, looked up by id (see *Schema evolution*).
 
 **Stage 3**
@@ -461,7 +514,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 - **Bronze keeps the raw bytes, not decoded rows:** if a parsing bug is found next month, silver can be rebuilt from bronze with the fixed code. Decoding at landing time would bake the bug in. Each row keeps its Schema Registry id, so a future reader knows which contract version wrote it.
 - **Two different exactly-once mechanisms:** bronze and quarantine use Iceberg's streaming sink, which records each micro-batch's epoch in the snapshot and skips a batch it has already committed. Silver reads a topic that is itself at-least-once (Stage 2 → Kafka), so it needs more than that: an insert-only `MERGE` keyed on `event_id`. Matching on `event_time` too (it never changes for an event), plus the batch's time range, lets Iceberg touch only the day partitions involved. Spark turns an insert-only `MERGE` into an anti-join and an append, so no existing files are rewritten.
 - **Partitioning follows the questions asked:** silver by event day and type, because detection asks "what happened on day X" and "show me network events". Bronze by topic and ingest day, because replays ask "re-read topic Y since Z".
-- **Small files are expected, and handled:** a commit every minute across several partitions creates many small files. `make lake-compact` merges them into large ones and expires old snapshots. In Stage 4, Airflow runs it on a schedule.
+- **Small files are expected, and handled:** a commit every minute across several partitions creates many small files. `make lake-compact` merges them into large ones and expires old snapshots; Airflow's nightly maintenance DAG now does the same through Trino (Stage 4).
 - **Schema-first, not producer-first:** the registry is the gate, and a contract version is registered (and compatibility-checked) before any producer can use it. That also means a consumer started after `make schemas` already knows every version it will see. The registry is read once at startup, so a version registered while the job runs is quarantined until the next restart. That's a deliberate, safe failure mode rather than a silent misread.
 - **New fields go at the end, everywhere:** that's where Iceberg places a column added to an existing table, so a freshly created table and an evolved one have identical layouts, and silver's insert-only `MERGE` lines up by name either way.
 - **The catalog's SQLite backend is single-writer, and it took two attempts to configure:** the first `dbt build` (4 threads) failed with `SQLITE_BUSY`, because two namespaces were created at once and SQLite allows one writer at a time. The first fix, WAL mode plus a busy timeout, made it *worse*: the errors became `SQLITE_BUSY_SNAPSHOT`, which only exists in WAL mode. A pooled connection holding an old read snapshot can't upgrade to a write after another connection has written, and no timeout helps. It failed even with one dbt thread, because Trino makes several catalog calls per statement. The working configuration is the classic rollback journal (`journal_mode=DELETE`, stated explicitly because WAL sticks to the file) with a 30 s `busy_timeout`, so a second writer waits instead of failing, plus dbt on one thread for margin. Reading the catalog's own logs, rather than guessing, is what found it. A third problem surfaced on the first re-run: dbt reloading a seed hung forever. The catalog keeps a pool of two connections, and the table drop on one was waiting on a lock held by the other, so it was waiting on itself. Capping the pool at one connection (`CATALOG_CLIENTS=1`) serialises every catalog call and fixed it. Daily runs also skip the seeds now, since the reference data doesn't change day to day. In production the catalog would sit on Postgres, or be a managed catalog such as Polaris or Glue.
@@ -478,7 +531,7 @@ One simulated weekday ≈ **557,000 events** (network 57 %, DNS 35 %, file 6 %, 
 | 3 | Iceberg lakehouse on SeaweedFS: bronze/silver, partitioning, idempotent writes, time travel, compaction, schema evolution | Done |
 | 4 | Trino; dbt models + tests (gold layer); Airflow orchestration and backfills | Done |
 | 5 | Quieter attacks, a clean training week, six detectors, plain-English alerts, scored against ground truth | Done |
-| 6 | Observability, benchmarks, Terraform, dashboards, demo (CI is already running) | |
+| 6 | Security console and quarantine throughput fix (done); pipeline metrics, benchmarks, Terraform, demo, launch | In progress |
 
 ## Project layout
 
@@ -503,6 +556,7 @@ airflow/dags/               gold_daily, backfill, lake_maintenance DAGs + nw_com
 dbt/models/detections/      Stage 5: training sets, six detectors, the alerts table
 dbt/models/evaluation/      Stage 5: answer key matching, per-attack and per-detector scorecards
 src/nightswatch/evaluation/ load the answer key, print alerts, print the scorecard
+src/nightswatch/console/    Stage 6: the security console (FastAPI over Trino + a single-page app)
 docker/airflow/             Airflow 3.3 image: Trino provider + dbt-trino in its own venv
 tests/                      pytest suite (Spark tests run in the container: make test-spark)
 .github/workflows/ci.yml    GitHub Actions: lint, full test suite incl. Spark, dbt parse, Airflow DAG checks

@@ -32,7 +32,7 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Install
-        run: pip install -e ".[dev,spark,analytics]"
+        run: pip install -e ".[dev,spark,analytics,console]"
       - name: Contracts are valid Avro
         run: python -c "import json,glob,fastavro; [fastavro.parse_schema(json.load(open(f))) for f in glob.glob('schemas/*.avsc')]; print('ok')"
       - name: Simulator smoke test (one simulated day, no Kafka)

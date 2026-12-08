@@ -11,9 +11,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "ruff>=0.6"]
-spark = ["pyspark==3.5.*"]
-analytics = ["dbt-trino==1.12.0"]   # Stage 4: dbt + the Trino client   # tests only; the job itself runs in the Spark container
+dev = ["pytest>=8.0", "ruff>=0.6", "httpx>=0.27"]
+spark = ["pyspark==3.5.*"]          # tests only; the job itself runs in the Spark container
+analytics = ["dbt-trino==1.12.0"]   # Stage 4: dbt + the Trino client
+console = ["fastapi>=0.115", "uvicorn>=0.30"]   # Stage 6: the security console (API + single-page app)
 
 [build-system]
 requires = ["setuptools>=68"]

@@ -10,7 +10,7 @@ DBT_VARS = $(if $(DAY),--vars '{run_date: "$(DAY)"}' --exclude resource_type:see
 	reference build stream stream-logs stream-stop stream-reset verify test-spark \
 	lake-up lake-smoke lake-explore lake-verify lake-compact lake-sql schemas demo-day2 dataset \
 	batch trino-smoke trino-sql gold gold-test dbt-docs \
-	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain detect alerts score
+	airflow airflow-logs airflow-check airflow-gold airflow-backfill airflow-maintain detect alerts score console
 
 help: ## Show this help
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -18,7 +18,7 @@ help: ## Show this help
 setup: ## Create .venv and install the project + dev tools
 	python3 -m venv .venv
 	$(PY) -m pip install --upgrade pip
-	$(PY) -m pip install -e ".[dev,analytics]"
+	$(PY) -m pip install -e ".[dev,analytics,console]"
 
 up: ## Start Redpanda + Console, create topics, register data contracts
 	docker compose up -d
@@ -149,6 +149,10 @@ detect: ## Run the six detectors (+ their tests) over the days after the trainin
 
 alerts: ## Show the alerts, most serious first: make alerts (or DAY=2026-12-08)
 	$(PY) -m nightswatch.evaluation.alerts $(DAY)
+
+console: ## The security console on http://localhost:8600 (needs Trino: make batch or make airflow)
+	@echo "Night's Watch console: http://localhost:8600   (Ctrl+C to stop)"
+	$(PY) -m nightswatch.console
 
 score: ## Mark the detectors' homework: load the answer key, build the scorecard, print it
 	$(PY) -m nightswatch.evaluation.load_truth
